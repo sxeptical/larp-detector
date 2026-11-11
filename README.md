@@ -16,7 +16,8 @@ extension judges each feed post with [Jev](https://typesafe.ai) — TypeSafe AI'
 Each pill looks like `• LARP | 73%` — a colored dot (red for larp, green for
 real, gold for sponsored) plus the label and confidence. Pills are pinned
 to the top-right of each post, on the header strip, so they stay legible even
-when a post is mostly image; hover for the full probability breakdown.
+when a post is mostly image. Hover or focus a pill for the full probability
+breakdown; click, tap, Enter, or Space pins it open.
 
 ## Install
 
@@ -59,8 +60,9 @@ enable "Also badge the REAL ONEs" in the popup to see every verdict.
 content/content.js        DOM only: MutationObserver + IntersectionObserver,
                           extracts visible posts, renders badges.
 background/service-worker.js  Holds the API key, owns the request queue
-                          (concurrency 3, retry/backoff), the persistent verdict
-                          cache, and all provider calls.
+                          (concurrency 3, newest first, oldest overflow
+                          dropped), the persistent verdict cache, the provider
+                          circuit breaker, and all provider calls.
 lib/questions.js          The LARP taxonomy — one batched Jev request per post:
                           positive-evidence nouls (work_shown, image_crafted,
                           stat_farming, the tech-LARP composite grandiose_claims
@@ -81,8 +83,9 @@ lib/heuristics.js         Regex fallback + mock mode. Same answer shape as Jev.
 lib/jev-client.js         Provider adapter: typesafe (Jev direct) /
                           openrouter (Jev via OpenRouter's alpha Decisions
                           API) / openrouter-chat (structured-output chat-model
-                          estimate) / mock. Retries 429/529 with backoff; guards
-                          against model IDs leaking across providers.
+                          estimate) / mock. Retries 429/5xx with backoff; one
+                          timeout covers headers and body; guards against
+                          model IDs leaking across providers.
 ui/                       Popup (toggle, sensitivity slider) and Options
                           (key, provider, Test connection, clear cache).
 ```
@@ -114,6 +117,26 @@ Design decisions worth knowing:
   that settles into the header strip after 1.8s (under
   `prefers-reduced-motion`, the slam animation is skipped and the stamp starts
   settled).
+- **A failing provider is noticed, not retried per post.** A 401/402/403
+  (bad key, no credits) stops provider calls for 10 minutes and a 429 for a
+  minute (or its `Retry-After`); posts get heuristic verdicts meanwhile. The
+  error shows in the popup and as a red `!` on the toolbar icon, and survives
+  the worker sleeping (`chrome.storage.session`). Changing the key, provider,
+  or model, or a successful **Test connection**, clears it. A chat-model reply
+  with missing or non-numeric answers counts as a failure too, instead of
+  reading as zeros.
+- **Newest posts first.** On a fast scroll the posts on screen were requested
+  last, so the worker's queue is LIFO and drops the oldest requests beyond 12;
+  a dropped post is asked for again if it's still on screen.
+- **No web-accessible resources.** Nothing in the extension is exposed to
+  linkedin.com, so the page can't probe for it. If the worker can't answer,
+  the card stays unmarked and the next scan retries.
+- **Localized LinkedIn.** Timestamps (`2d`, `3 Std.`, `3日`) and connection
+  degrees (`• 3rd+`, `• 3.+`) are matched by shape, and the headline parser
+  anchors on the degree line, so both work in any locale. "Promoted" and
+  "Follow" come from per-locale word lists in `content/content.js`; the
+  localized parser cases in `dev/test-headline-parser.mjs` are constructed,
+  not sampled from a live non-English feed.
 - **API keys stay in the service worker.** They live under their own storage key
   (`larp_secrets`), `chrome.storage.local` is closed to content scripts
   (`setAccessLevel`), and the worker only hands keys to the options page —
@@ -132,17 +155,22 @@ Design decisions worth knowing:
    value means yes.
 4. **Pin the model version** once you've tuned thresholds (`jev-1.13.0` instead
    of `jev-latest`) — set it in Options.
-5. Test against labeled posts before trusting a threshold. The dev harness:
+5. Test against labeled posts before trusting a threshold. Every sample in
+   `dev/preview.mjs` carries its expected REAL/LARP label and a mismatch fails
+   the run (it's part of `npm test`), so threshold drift shows up in CI. The
+   dev harness:
 
 ```bash
-node dev/preview.mjs          # heuristics only, no key needed
+node dev/preview.mjs          # heuristics only, no key needed; asserts labels
 TYPESAFE_API_KEY=... node dev/preview.mjs --live                    # through real Jev (direct)
 OPENROUTER_API_KEY=... node dev/preview.mjs --live --openrouter     # through Jev via OpenRouter Decisions
 OPENROUTER_API_KEY=... node dev/preview.mjs --live --openrouter-chat # through the chat-model estimate
 node dev/smoke.mjs            # integration test: real service worker, mocked endpoints
 node dev/test-worker-state.mjs  # worker state: cold start, failure caching, cache keys, key isolation
-node dev/test-content-script.mjs  # content script: reshares, cache clear, rescans, reduced-motion stamp
-npm test                      # headline parser + smoke + worker-state + content-script
+node dev/test-content-script.mjs  # content script: reshares, cache clear, rescans, stamp, navigation, badge a11y
+node dev/test-jev-client.mjs  # provider adapter: strict chat answers, body timeout, Retry-After
+npm test                      # all of the above + the headline parser
+npm run lint                  # web-ext lint (addons-linter) on the Firefox build
 node dev/test-headline-parser.mjs   # headline parser vs lines sampled from the live feed
 ```
 
@@ -165,7 +193,10 @@ browser-control execute --session <id> --file dev/linkedin-sweep.js
 ```
 
 Edit the `SAMPLES` array in `dev/preview.mjs` — when you pre-label real feed
-posts, label **LARP or REAL**, not degrees of cringe.
+posts, label **LARP or REAL** (the `expect` field), not degrees of cringe.
+
+CI (`.github/workflows/ci.yml`) runs `npm test` and `npm run lint` on every
+push to `main` and every pull request.
 
 Regenerate icons after editing the crab:
 
@@ -188,4 +219,10 @@ python3 dev/make-icons.py
   liking, or scraping. Personal-use tool.
 - Badges are judgments, not verdicts. The tooltip always shows the full
   probability breakdown so you can tell when Jev is unsure.
+- The version lives in `manifest.json` only; `dev/package.sh` reads it from
+  there.
+
+## License
+
+[MIT](LICENSE)
 

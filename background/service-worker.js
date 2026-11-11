@@ -14,6 +14,7 @@ const STORAGE_KEYS = {
   settings: 'larp_settings', // everything except the API keys
   secrets: 'larp_secrets', // API keys only — never sent to content scripts
   cache: 'larp_verdict_cache',
+  health: 'larp_provider_health', // storage.session: last provider failure, survives worker sleep
 };
 const SECRET_FIELDS = ['apiKey', 'openrouterApiKey'];
 
@@ -29,6 +30,15 @@ const DEFAULT_SETTINGS = {
 
 const CACHE_LIMIT = 2000;
 const CONCURRENCY = 3;
+/** Queued requests beyond this are dropped, oldest first — those posts are long scrolled past. */
+const MAX_PENDING = 12;
+
+/**
+ * Account-level failures: every call would fail the same way until the user
+ * acts (bad key, no credits) or the rate limit resets, so stop calling the
+ * provider for this long and serve heuristics instead.
+ */
+const BREAKER_MS = { 401: 10 * 60_000, 402: 10 * 60_000, 403: 10 * 60_000, 429: 60_000 };
 
 /** Bump when the question set changes; invalidates the verdict cache. */
 const TAX_VERSION = 'tax-5';
@@ -52,7 +62,7 @@ let settings = { ...DEFAULT_SETTINGS };
 let settingsReady = null;
 
 function ensureSettingsLoaded() {
-  settingsReady ??= loadSettings().catch((err) => {
+  settingsReady ??= Promise.all([loadSettings(), loadHealth()]).catch((err) => {
     settingsReady = null;
     throw err;
   });
@@ -77,10 +87,14 @@ function persistSettings() {
 
 async function saveSettings(patch) {
   await ensureSettingsLoaded();
+  // A new key, provider, or model deserves a fresh try.
+  const provider = (s) => `${engineTag(s)}\u0000${providerApiKey(s)}`;
+  const providerBefore = provider(settings);
   for (const field of Object.keys(DEFAULT_SETTINGS)) {
     if (field in patch) settings = { ...settings, [field]: patch[field] };
   }
   await persistSettings();
+  if (provider(settings) !== providerBefore) setHealth(null);
   broadcastSettings();
 }
 
@@ -208,17 +222,25 @@ function persistCacheSoon() {
 
 let active = 0;
 const pending = [];
+/** What a request dropped from the queue resolves to; the tab asks again if the post is still on screen. */
+const DROPPED = Symbol('dropped');
 
+/**
+ * Newest first: on a fast scroll the posts on screen were requested last, so
+ * a FIFO would judge everything already scrolled past before them. The
+ * oldest requests beyond MAX_PENDING are dropped outright.
+ */
 function enqueue(fn) {
   return new Promise((resolve, reject) => {
     pending.push({ fn, resolve, reject });
+    while (pending.length > MAX_PENDING) pending.shift().resolve(DROPPED);
     pump();
   });
 }
 
 function pump() {
   while (active < CONCURRENCY && pending.length > 0) {
-    const { fn, resolve, reject } = pending.shift();
+    const { fn, resolve, reject } = pending.pop();
     active++;
     fn()
       .then(resolve, reject)
@@ -244,17 +266,110 @@ const stats = {
 };
 
 // ---------------------------------------------------------------------------
+// Provider health — circuit breaker and the visible error
+// ---------------------------------------------------------------------------
+
+/**
+ * The last provider failure: { engine, status, message, detail, at, until }.
+ * `until` is when the breaker closes again (0 for transient errors, which
+ * never open it). Kept in storage.session so the popup still sees it after
+ * the worker sleeps, and mirrored on the toolbar icon.
+ */
+let health = null;
+
+async function loadHealth() {
+  try {
+    const stored = await chrome.storage.session?.get(STORAGE_KEYS.health);
+    health = stored?.[STORAGE_KEYS.health] || null;
+  } catch {
+    health = null;
+  }
+}
+
+function setHealth(next) {
+  const changed = Boolean(health) !== Boolean(next) || health?.until !== next?.until || health?.message !== next?.message;
+  health = next;
+  if (!changed) return;
+  try {
+    const session = chrome.storage.session;
+    (next ? session?.set({ [STORAGE_KEYS.health]: next }) : session?.remove(STORAGE_KEYS.health))?.catch(() => {});
+  } catch {
+    // storage.session unavailable: the in-memory copy still drives the breaker
+  }
+  showHealthOnIcon(next);
+}
+
+/** A red "!" on the toolbar icon while the breaker is open; the tooltip says why. */
+function showHealthOnIcon(h) {
+  const action = chrome.action;
+  if (!action) return;
+  const open = Boolean(h?.until);
+  try {
+    action.setBadgeText({ text: open ? '!' : '' })?.catch?.(() => {});
+    if (open) action.setBadgeBackgroundColor({ color: '#d93025' })?.catch?.(() => {});
+    action.setTitle({ title: open ? `LARP Detector — ${h.message}` : 'LARP Detector' })?.catch?.(() => {});
+  } catch {
+    // action API missing (tests) — the popup still shows the error
+  }
+}
+
+function describeProviderError(err) {
+  switch (err?.status) {
+    case 401:
+    case 403:
+      return `API key rejected (HTTP ${err.status}) — check it in Options`;
+    case 402:
+      return 'Provider account is out of credits (HTTP 402)';
+    case 429:
+      return 'Rate limited by the provider (HTTP 429)';
+    default:
+      return err?.message || String(err);
+  }
+}
+
+function recordProviderFailure(err, engine) {
+  const cooldown = BREAKER_MS[err?.status];
+  const now = Date.now();
+  setHealth({
+    engine,
+    status: err?.status || 0,
+    message: describeProviderError(err),
+    detail: String(err?.message || err).slice(0, 300),
+    at: now,
+    until: cooldown ? now + Math.max(cooldown, err.retryAfterMs || 0) : 0,
+  });
+}
+
+function breakerOpen(engine) {
+  return Boolean(health && health.engine === engine && health.until > Date.now());
+}
+
+// ---------------------------------------------------------------------------
 // Analysis
 // ---------------------------------------------------------------------------
 
-/** `s` is a settings snapshot, so a call queued under one engine can't run under another. */
-async function analyzeRaw(post, s) {
+function heuristicFallback(post, error) {
+  stats.sessionFallbacks++;
+  const result = analyzeHeuristically(post);
+  if (!result) return null;
+  return { ...result, source: FALLBACK_SOURCE, error };
+}
+
+/**
+ * `s` is a settings snapshot, so a call queued under one engine can't run
+ * under another. `bypassBreaker` is for the options page's Test connection,
+ * which must reach the provider even while the breaker is open.
+ */
+async function analyzeRaw(post, s, { bypassBreaker = false } = {}) {
   // Provider chosen in settings; heuristics double as mock mode and fallback.
   if (s.provider === 'mock' || !providerApiKey(s)) {
     const result = analyzeHeuristically(post);
     if (!result) return null;
     return { ...result, source: 'heuristic' };
   }
+
+  const engine = engineTag(s);
+  if (!bypassBreaker && breakerOpen(engine)) return heuristicFallback(post, health.message);
 
   try {
     const result = await callJev(
@@ -264,14 +379,13 @@ async function analyzeRaw(post, s) {
     stats.sessionCalls++;
     stats.lastModel = result.model;
     stats.lastError = null;
+    if (health?.engine === engine) setHealth(null);
     return { ...result, source: 'jev' };
   } catch (err) {
-    stats.sessionFallbacks++;
     stats.lastError = err.message || String(err);
     console.warn('[LARP] Jev call failed, falling back to heuristics:', err);
-    const result = analyzeHeuristically(post);
-    if (!result) return null;
-    return { ...result, source: FALLBACK_SOURCE };
+    recordProviderFailure(err, engine);
+    return heuristicFallback(post, health.message);
   }
 }
 
@@ -294,6 +408,7 @@ async function analyzePost(post) {
     if (!inflight.has(key)) {
       const promise = enqueue(() => analyzeRaw(post, snapshot))
         .then((result) => {
+          if (result === DROPPED) return DROPPED;
           if (!result) return null;
           const verdict = composeVerdict(result.answers, {
             model: result.model,
@@ -308,6 +423,7 @@ async function analyzePost(post) {
       inflight.set(key, promise);
     }
     entry = await inflight.get(key);
+    if (entry === DROPPED) return { verdict: null, show: false, cached: false, dropped: true };
     // A fallback verdict means the provider hiccuped; caching it would pin the
     // noisy heuristic answer to this post long after the provider recovers.
     if (entry && entry.verdict.source !== FALLBACK_SOURCE && generation === cacheGeneration) {
@@ -369,7 +485,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           await ensureCacheLoaded();
           sendResponse({
             ok: true,
-            stats: { ...stats, cacheSize: cache.size, settings: publicSettings() },
+            stats: {
+              ...stats,
+              cacheSize: cache.size,
+              settings: publicSettings(),
+              // Only the current engine's failure is relevant to what the user sees now.
+              health: health?.engine === engineTag(settings) ? { ...health, open: breakerOpen(health.engine) } : null,
+            },
           });
           break;
         }
@@ -388,7 +510,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case 'TEST_PROVIDER': {
           const started = performance.now();
-          const result = await analyzeRaw(msg.post || TEST_POST, settings);
+          const result = await analyzeRaw(msg.post || TEST_POST, settings, { bypassBreaker: true });
           const verdict = result
             ? composeVerdict(result.answers, {
                 model: result.model,
@@ -401,6 +523,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             latencyMs: Math.round(performance.now() - started),
             model: result?.model ?? null,
             source: result?.source ?? null,
+            error: result?.error ?? null, // set when the provider failed and heuristics answered
             verdict,
           });
           break;

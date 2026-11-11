@@ -10,6 +10,9 @@
  *  - under prefers-reduced-motion the LARP stamp starts settled
  *  - the pill clears LinkedIn controls on its row, measured per card
  *  - pills dropped by a LinkedIn re-render come back; textless cards are retried
+ *  - SPA navigation is caught through the Navigation API, not a history patch
+ *  - promoted cards get the worker's SPONSORED verdict; dropped/failed requests retry
+ *  - the pill opens its details card by click and keyboard, linked by aria-describedby
  */
 
 const EXT_URL = 'chrome-extension://test/';
@@ -61,8 +64,19 @@ function makeEl(tag = 'div', attrs = {}) {
     setAttribute: (k, v) => {
       attrs[k] = String(v);
     },
+    removeAttribute: (k) => {
+      delete attrs[k];
+    },
     addEventListener: (ev, fn) => {
       (listeners[ev] ??= []).push(fn);
+    },
+    /** Test helper: fire this element's listeners for `ev`. */
+    dispatch: (ev, props = {}) => {
+      const event = { type: ev, defaultPrevented: false, propagationStopped: false, ...props };
+      event.preventDefault = () => (event.defaultPrevented = true);
+      event.stopPropagation = () => (event.propagationStopped = true);
+      for (const fn of listeners[ev] || []) fn(event);
+      return event;
     },
     getBoundingClientRect: () => ({ top: el._top, bottom: el._bottom, right: 400 }),
     appendChild: (child) => {
@@ -151,21 +165,26 @@ let ioCallback = null;
 let reducedMotion = true;
 const analyzedUrns = [];
 let currentShow = true;
+/** Overrides the worker's ANALYZE_POST answer when set. */
+let respond = null;
 
 globalThis.Node = { ELEMENT_NODE: 1 };
 const windowListeners = {};
+const navigationListeners = {};
 globalThis.window = {
   innerHeight: 800,
   innerWidth: 1200,
   addEventListener: (ev, fn) => (windowListeners[ev] = fn),
   matchMedia: () => ({ matches: reducedMotion }),
+  navigation: { addEventListener: (ev, fn) => (navigationListeners[ev] = fn) },
 };
+const documentListeners = {};
 globalThis.document = {
   body: main,
   createElement: (tag) => makeEl(tag),
   querySelectorAll: (sel) => FEED_ROOTS[sel] ?? main.querySelectorAll(sel),
+  addEventListener: (ev, fn) => (documentListeners[ev] = fn),
 };
-globalThis.history = { pushState: () => {}, replaceState: () => {} };
 globalThis.requestIdleCallback = (fn) => fn();
 globalThis.IntersectionObserver = class {
   constructor(cb) {
@@ -212,6 +231,7 @@ globalThis.chrome = {
         cb({ ok: true, settings: { enabled: true, showGenuine: false, sensitivity: 1.5 } });
       } else if (msg.type === 'ANALYZE_POST') {
         analyzedUrns.push(msg.post.urn);
+        if (respond) return cb(respond(msg.post));
         cb({
           ok: true,
           verdict: { kind: 'larp', label: 'LARP', pct: 80, score: 3.2, details: [] },
@@ -319,6 +339,94 @@ const rect = (left, top, width, height) => () => ({ left, top, width, height, ri
   intervalFn();
   check('a card that never gets text stops being retried', window.__larpDebug.skipped === skippedBefore);
   imageOnly.remove();
+}
+
+// SPA navigation: the Navigation API's navigate event schedules a rescan ----
+{
+  check('listens for navigate on the Navigation API (no history patch)', typeof navigationListeners.navigate === 'function');
+  check('...and not for popstate when the Navigation API exists', !windowListeners.popstate);
+  const scansBefore = window.__larpDebug.scans;
+  navigationListeners.navigate();
+  await delay(600);
+  check('a navigate event triggers a rescan', window.__larpDebug.scans > scansBefore);
+}
+
+// Promoted cards: SPONSORED comes from the worker, with no "checking" pill ---
+{
+  const ad = makePostCard('update-card-focus-ad', 'Buy our thing today.');
+  ad.innerText = `Feed post\nPromoted\nAcme Corp\nBuy our thing today.`;
+  let sawAnalyzingPill = null;
+  let sentPromoted = null;
+  respond = (post) => {
+    sawAnalyzingPill = ad.querySelectorAll('.larp-badge').some((b) => b.dataset.kind === 'analyzing');
+    sentPromoted = post.isPromoted;
+    return { ok: true, show: true, verdict: { kind: 'sponsored', label: 'SPONSORED', pct: null, score: null, details: [] } };
+  };
+  root.appendChild(ad);
+  analyzedUrns.length = 0;
+  ioCallback([{ isIntersecting: true, target: ad }]);
+  const pill = pillOf(ad);
+  check('promoted card is sent to the worker flagged isPromoted', sentPromoted === true && pill?.dataset.label === 'SPONSORED');
+  check('...without a "checking for larp" pill', sawAnalyzingPill === false);
+  respond = null;
+  ad.remove();
+}
+
+// Dropped or failed requests leave the card unmarked so the next scan retries
+{
+  const card = makePostCard('update-card-focus-dropped', 'A post the worker dropped from its queue while scrolling.');
+  root.appendChild(card);
+  respond = () => ({ ok: true, verdict: null, show: false, dropped: true });
+  analyzedUrns.length = 0;
+  ioCallback([{ isIntersecting: true, target: card }]);
+  check('a dropped request leaves no pill behind', card.querySelectorAll('.larp-badge').length === 0);
+  respond = null;
+  intervalFn();
+  check('a dropped post that is still visible is requested again', analyzedUrns.filter((u) => u === 'update-card-focus-dropped').length === 2 && Boolean(pillOf(card)));
+  card.remove();
+
+  const failing = makePostCard('update-card-focus-failing', 'A post whose request the worker could not answer at all.');
+  root.appendChild(failing);
+  respond = () => ({ ok: false, error: 'boom' });
+  analyzedUrns.length = 0;
+  ioCallback([{ isIntersecting: true, target: failing }]);
+  respond = null;
+  intervalFn();
+  check('a failed request is retried on the next scan', analyzedUrns.filter((u) => u === 'update-card-focus-failing').length === 2 && Boolean(pillOf(failing)));
+  failing.remove();
+}
+
+// Badge accessibility: click / Enter / Space pin the details card -------------
+{
+  const card = makePostCard('update-card-focus-a11y', 'A post whose pill is opened by keyboard and by touch.');
+  root.appendChild(card);
+  ioCallback([{ isIntersecting: true, target: card }]);
+  const pill = pillOf(card);
+  const detailsCard = () => main._children.find((c) => c.classList.contains('larp-card'));
+  check('pill starts collapsed', pill.getAttribute('aria-expanded') === 'false' && pill.getAttribute('aria-controls') === 'larp-detector-card');
+
+  const enter = pill.dispatch('keydown', { key: 'Enter' });
+  check('Enter opens the details card', Boolean(detailsCard()) && pill.getAttribute('aria-expanded') === 'true');
+  check('...linked by aria-describedby', pill.getAttribute('aria-describedby') === 'larp-detector-card' && detailsCard()?.id === 'larp-detector-card');
+  check('...and the key press does not reach LinkedIn', enter.defaultPrevented && enter.propagationStopped);
+  pill.dispatch('mouseleave');
+  check('a pinned card survives mouseleave', Boolean(detailsCard()));
+  pill.dispatch('keydown', { key: 'Escape' });
+  check('Escape closes it', !detailsCard() && pill.getAttribute('aria-expanded') === 'false' && pill.getAttribute('aria-describedby') === null);
+
+  // Touch: a tap fires mouseenter then click; a second tap closes.
+  pill.dispatch('mouseenter');
+  const click = pill.dispatch('click');
+  check('a tap pins the card open', Boolean(detailsCard()) && pill.getAttribute('aria-expanded') === 'true');
+  check('...without opening the post underneath', click.defaultPrevented && click.propagationStopped);
+  pill.dispatch('click');
+  check('a second tap closes it', !detailsCard());
+
+  pill.dispatch('keydown', { key: ' ' });
+  check('Space opens it too', Boolean(detailsCard()));
+  documentListeners.pointerdown({ target: main });
+  check('a press elsewhere closes a pinned card', !detailsCard());
+  card.remove();
 }
 
 // Page without posts (messaging, settings…): the periodic scan stops

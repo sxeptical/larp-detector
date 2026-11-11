@@ -297,6 +297,10 @@ check('coin-flip LARP verdicts are hidden', !shouldShow({ kind: 'larp', pct: 45,
 const { analyzeHeuristically } = await import('../lib/heuristics.js');
 const h = analyzeHeuristically({ post_text: 'So exhausted from all the keynotes this month. Grateful, but my voice is gone. Who else is running on fumes?', author_headline: '' });
 check('heuristics flag a complaint-based humblebrag', h?.answers?.humblebrag?.noul > 0.7, String(h?.answers?.humblebrag?.noul));
+const statFarming = (post_text) => analyzeHeuristically({ post_text, author_headline: '' }).answers.stat_farming.noul;
+check('"customer interviews" is not view-farming', statFarming('We ran 30 customer interviews and rewrote onboarding around them.') === 0);
+check('"reached out" is not reach-farming', statFarming('A former colleague reached out and I joined their team.') === 0);
+check('real follower bragging still counts', statFarming('Just crossed 10,000 followers and 2M impressions this year.') > 0);
 
 console.log(failures === 0 ? '\nAll smoke tests passed.' : `\n${failures} smoke test(s) FAILED.`);
 process.exit(failures === 0 ? 0 : 1);

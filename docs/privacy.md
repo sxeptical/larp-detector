@@ -1,6 +1,6 @@
 # LARP Detector for LinkedIn — Privacy Policy
 
-_Last updated: 8 October 2026_
+_Last updated: 11 November 2026_
 
 LARP Detector is a browser extension that labels LinkedIn posts REAL or LARP as you scroll. This policy explains what data it handles and where that data goes.
 
@@ -32,6 +32,8 @@ The extension uses `chrome.storage.local`, which never leaves your browser:
 - **Settings:** on/off, sensitivity, provider, and model.
 - **API keys:** kept in the extension's background worker only and never exposed to LinkedIn's page.
 - **Verdict cache:** recent verdicts keyed by a hash of the post, so a post isn't judged twice. It stores the verdict, not the post text.
+
+It also keeps the provider's last error (for example "API key rejected") in `chrome.storage.session` so the popup can show it. That storage is in memory and is cleared when the browser closes.
 
 You can clear the cache any time with **Clear cache** in the popup. Uninstalling the extension deletes all of it.
 

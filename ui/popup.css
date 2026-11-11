@@ -164,6 +164,12 @@ select {
   color: #dc2626;
 }
 
+.provider-error {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(220, 38, 38, 0.08);
+}
+
 .stats {
   display: flex;
   justify-content: space-between;

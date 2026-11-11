@@ -95,7 +95,7 @@
   line-height: 1;
   white-space: nowrap;
 
-  cursor: help;
+  cursor: pointer; /* click / tap pins the details card open */
   user-select: none;
   outline: none;
 }

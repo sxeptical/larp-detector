@@ -16,9 +16,16 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(root, p), 'utf8');
 
-/** Our libs are simple modules — strip ESM syntax for concatenation. */
-const stripModuleSyntax = (src) =>
-  src.replace(/^import[^;]+;$/gm, '').replace(/^export\s+/gm, '');
+/**
+ * Our libs are simple modules — strip ESM syntax for concatenation. Each one
+ * gets its own scope (their private helpers share names, e.g. clamp01) and
+ * hands only its exports to the bundle's scope.
+ */
+const stripModuleSyntax = (src) => {
+  const exported = [...src.matchAll(/^export\s+(?:async\s+)?(?:function\*?|const|let|class)\s+([A-Za-z_$][\w$]*)/gm)].map((m) => m[1]);
+  const body = src.replace(/^import[^;]+;$/gm, '').replace(/^export\s+/gm, '');
+  return `const { ${exported.join(', ')} } = (() => {\n${body}\nreturn { ${exported.join(', ')} };\n})();`;
+};
 
 const questions = stripModuleSyntax(read('lib/questions.js'));
 const heuristics = stripModuleSyntax(read('lib/heuristics.js'));
@@ -59,6 +66,11 @@ window.chrome = {
     sendMessage: (msg, cb) => {
       if (msg.type === 'GET_SETTINGS') {
         setTimeout(() => cb({ ok: true, settings: __testSettings }), 10);
+        return;
+      }
+      if (msg.type === 'ANALYZE_POST' && msg.post.isPromoted) {
+        // The worker owns the sponsored verdict; mirror it here.
+        setTimeout(() => cb({ ok: true, verdict: sponsoredVerdict(), show: true }), 0);
         return;
       }
       if (msg.type === 'ANALYZE_POST') {

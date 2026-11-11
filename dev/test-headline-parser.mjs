@@ -13,16 +13,17 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const src = readFileSync(join(root, 'content/content.js'), 'utf8');
 
-const start = src.indexOf('const RE_CHROME_LINE');
-const end = src.indexOf('function isPromotedCard');
+const start = src.indexOf('const PROMOTED_WORDS');
+const end = src.indexOf('function extractPost');
 if (start === -1 || end === -1) throw new Error('parser source not found in content.js');
 const parserCode = src.slice(start, end);
-const { cardLines, extractHeadlineFromLines } = new Function(
-  `${parserCode}; return { cardLines, extractHeadlineFromLines };`
+const { cardLines, extractHeadlineFromLines, isPromotedCard } = new Function(
+  `const SELECTORS = { actor: [] }; ${parserCode}; return { cardLines, extractHeadlineFromLines, isPromotedCard };`
 )();
 
 /** Run the full pipeline like content.js does: cardLines -> parser. */
 const run = (lines, post) => extractHeadlineFromLines(cardLines({ innerText: lines.join('\n') }), post);
+const promoted = (lines) => isPromotedCard({ querySelector: () => null }, cardLines({ innerText: lines.join('\n') }));
 
 const CASES = [
   {
@@ -84,16 +85,70 @@ const CASES = [
     lines: ['Feed post', 'Promoted', 'Acme Corp', 'Sponsored', 'Do things faster.', 'Learn more'],
     post: 'Do things faster.',
     expect: '',
+    promoted: true,
+  },
+  {
+    name: 'body line shaped like a timestamp ("5 tips") is not skipped as one',
+    lines: ['Feed post', 'Acme Corp', '2d', '5 tips', 'for better standups.'],
+    post: '5 tips\nfor better standups.',
+    expect: '',
+  },
+  // Localized cards. These follow the English layout with translated chrome;
+  // they are constructed, not sampled from the live feed.
+  {
+    name: '[de] person post: translated chrome, degree anchor, "Folgen"',
+    lines: ['Beitrag im Feed', 'Vorgeschlagen', 'Anna Schmidt', '• 3.+', 'Produktmanagerin bei Beispiel GmbH', '2 Tg.', 'Folgen', 'Heute habe ich gelernt...'],
+    post: 'Heute habe ich gelernt...',
+    expect: 'Produktmanagerin bei Beispiel GmbH',
+    promoted: false,
+  },
+  {
+    name: '[fr] no headline: "1 sem. • Modifié" then "Suivre"',
+    lines: ['Publication dans le fil', 'Jean Dupont', '• 2e', '1 sem. • Modifié', 'Suivre', 'Bonjour à tous, voici notre bilan.'],
+    post: 'Bonjour à tous, voici notre bilan.',
+    expect: '',
+  },
+  {
+    name: '[es] promoted card is detected',
+    lines: ['Publicación del feed', 'Promocionado', 'Acme Corp', 'Haz las cosas más rápido.'],
+    post: 'Haz las cosas más rápido.',
+    promoted: true, // headline unused: promoted cards are never analyzed
+  },
+  {
+    name: '[de] "Gesponsert" card is detected',
+    lines: ['Beitrag im Feed', 'Acme GmbH', 'Gesponsert', 'Schneller arbeiten.'],
+    post: 'Schneller arbeiten.',
+    promoted: true,
+  },
+  {
+    name: '[ja] person post with a CJK timestamp',
+    lines: ['フィード投稿', '山田 太郎', '• 2nd', 'ソフトウェアエンジニア', '3日', 'フォロー', '今日はリリースしました。'],
+    post: '今日はリリースしました。',
+    expect: 'ソフトウェアエンジニア',
+  },
+  {
+    name: 'a headline that only resembles a timestamp ("3D Artist") is kept',
+    lines: ['Feed post', 'Sam Lee', '• 2nd', '3D Artist', '4h', 'Follow', 'New render is up.'],
+    post: 'New render is up.',
+    expect: '3D Artist',
+    promoted: false,
   },
 ];
 
 let failures = 0;
 for (const c of CASES) {
-  const got = run(c.lines, c.post);
-  const ok = got === c.expect;
-  if (!ok) failures++;
-  console.log(`${ok ? 'PASS' : 'FAIL'} ${c.name}`);
-  if (!ok) console.log(`    expected: ${JSON.stringify(c.expect)}\n    got:      ${JSON.stringify(got)}`);
+  if ('expect' in c) {
+    const got = run(c.lines, c.post);
+    const ok = got === c.expect;
+    if (!ok) failures++;
+    console.log(`${ok ? 'PASS' : 'FAIL'} ${c.name}`);
+    if (!ok) console.log(`    expected: ${JSON.stringify(c.expect)}\n    got:      ${JSON.stringify(got)}`);
+  }
+  if ('promoted' in c) {
+    const isPromoted = promoted(c.lines);
+    if (isPromoted !== c.promoted) failures++;
+    console.log(`${isPromoted === c.promoted ? 'PASS' : 'FAIL'} ${c.name} — promoted=${c.promoted}`);
+  }
 }
 
 console.log(failures === 0 ? '\nAll parser cases passed.' : `\n${failures} case(s) FAILED.`);

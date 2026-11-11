@@ -9,6 +9,8 @@
  *  - the cache is keyed per engine (mock/no-key vs provider+model)
  *  - old-format and fallback cache entries are dropped on load
  *  - API keys live in their own storage key and never reach content scripts
+ *  - a rejected key / rate limit opens a circuit breaker that survives worker sleep
+ *  - the queue serves the newest request first and drops the oldest overflow
  */
 
 const EXT_URL = 'chrome-extension://test/';
@@ -98,15 +100,15 @@ async function flushWorkerTurns({ turns = 25 } = {}) {
 let runId = 0;
 
 /** Install fresh chrome/fetch mocks, import a new worker instance, return helpers. */
-async function wake({ stored = {}, latencyMs = 0, providerOk = true } = {}) {
+async function wake({ stored = {}, session = new Map(), latencyMs = 0, providerOk = true, failStatus = 401 } = {}) {
   const store = new Map(Object.entries(structuredClone(stored)));
-  const env = { providerOk, fetchCalls: 0, tabMessages: [], handler: null };
+  const env = { providerOk, failStatus, fetchCalls: 0, tabMessages: [], handler: null, session, badge: { text: '', title: '' } };
 
   globalThis.fetch = async () => {
     env.fetchCalls++;
     return env.providerOk
       ? new Response(JSON.stringify(jevResponse()), { status: 200 })
-      : new Response('unauthorized', { status: 401 });
+      : new Response('nope', { status: env.failStatus });
   };
 
   globalThis.chrome = {
@@ -125,6 +127,24 @@ async function wake({ stored = {}, latencyMs = 0, providerOk = true } = {}) {
           for (const key of [].concat(k)) store.delete(key);
         },
         setAccessLevel: async () => {},
+      },
+      session: {
+        get: async (key) => (session.has(key) ? { [key]: structuredClone(session.get(key)) } : {}),
+        set: async (obj) => {
+          for (const [k, v] of Object.entries(obj)) session.set(k, structuredClone(v));
+        },
+        remove: async (key) => {
+          session.delete(key);
+        },
+      },
+    },
+    action: {
+      setBadgeText: async ({ text }) => {
+        env.badge.text = text;
+      },
+      setBadgeBackgroundColor: async () => {},
+      setTitle: async ({ title }) => {
+        env.badge.title = title;
       },
     },
     tabs: {
@@ -176,8 +196,9 @@ for (const [layout, seed] of Object.entries(LAYOUTS)) {
   }
 
   // 2. Provider failures are not cached --------------------------------------
+  // (400: a one-off failure. 401/403/429 open the circuit breaker — see 7.)
   {
-    const w = await wake({ stored: seed({ ...LIVE_SETTINGS, sensitivity: 0 }), providerOk: false });
+    const w = await wake({ stored: seed({ ...LIVE_SETTINGS, sensitivity: 0 }), providerOk: false, failStatus: 400 });
     const first = await w.call({ type: 'ANALYZE_POST', post: POST }, CONTENT_SCRIPT);
     check(`[${layout}] provider failure still yields a (fallback) verdict`, first.ok && first.verdict?.source === 'heuristic-fallback');
     w.providerOk = true;
@@ -339,6 +360,83 @@ for (const [layout, seed] of Object.entries(LAYOUTS)) {
     // A regression must read as a failure, never as a crash or a hung suite.
     check('CLEAR_CACHE in-flight guard block ran to completion', false, err.message);
   }
+}
+
+// 7. Circuit breaker ----------------------------------------------------------
+{
+  const session = new Map();
+  const stored = { larp_settings: { ...LIVE_SETTINGS, sensitivity: 0 }, larp_secrets: KEYS };
+  const w = await wake({ stored, session, providerOk: false, failStatus: 401 });
+  const other = { ...POST, post_text: `${POST.post_text} A second, different post.` };
+
+  const first = await w.call({ type: 'ANALYZE_POST', post: POST }, CONTENT_SCRIPT);
+  check('401 → heuristic fallback verdict', first.verdict?.source === 'heuristic-fallback');
+  await w.call({ type: 'ANALYZE_POST', post: other }, CONTENT_SCRIPT);
+  await w.call({ type: 'ANALYZE_POST', post: POST }, CONTENT_SCRIPT); // the rescan of an uncached fallback
+  check('after a 401 the breaker stops further provider calls', w.fetchCalls === 1, `fetchCalls=${w.fetchCalls}`);
+  check('the toolbar icon shows the error', w.badge.text === '!' && /API key rejected/.test(w.badge.title), JSON.stringify(w.badge));
+  const stats = await w.call({ type: 'GET_STATS' });
+  check('GET_STATS reports the open breaker', stats.stats.health?.open === true && stats.stats.health.status === 401);
+  check('the failure is kept in storage.session', session.get('larp_provider_health')?.status === 401);
+
+  // Worker sleeps and wakes: the breaker and the error come back from storage.session
+  const woken = await wake({ stored: Object.fromEntries(w.store), session, providerOk: false, failStatus: 401 });
+  await woken.call({ type: 'ANALYZE_POST', post: other }, CONTENT_SCRIPT);
+  check('the breaker survives the worker sleeping', woken.fetchCalls === 0, `fetchCalls=${woken.fetchCalls}`);
+  const wokenStats = await woken.call({ type: 'GET_STATS' });
+  check('...and so does the error the popup shows', /API key rejected/.test(wokenStats.stats.health?.message || ''));
+
+  const test = await woken.call({ type: 'TEST_PROVIDER' });
+  check('Test connection bypasses the breaker and reports the error', woken.fetchCalls === 1 && /API key rejected/.test(test.error || ''));
+
+  // A new key closes the breaker and clears the icon
+  woken.providerOk = true;
+  await woken.call({ type: 'SET_SETTINGS', patch: { apiKey: 'ts_NEW_KEY' } });
+  check('a new key clears the error', woken.badge.text === '' && !session.has('larp_provider_health'));
+  const after = await woken.call({ type: 'ANALYZE_POST', post: other }, CONTENT_SCRIPT);
+  check('...and the provider is called again', after.verdict?.source === 'jev' && woken.fetchCalls === 2);
+
+  // Transient failures fall back without opening the breaker
+  const t = await wake({ stored, providerOk: false, failStatus: 400 });
+  await t.call({ type: 'ANALYZE_POST', post: POST }, CONTENT_SCRIPT);
+  await t.call({ type: 'ANALYZE_POST', post: other }, CONTENT_SCRIPT);
+  check('a one-off failure does not open the breaker', t.fetchCalls === 2 && t.badge.text === '');
+  t.providerOk = true;
+  await t.call({ type: 'ANALYZE_POST', post: POST }, CONTENT_SCRIPT);
+  const tStats = await t.call({ type: 'GET_STATS' });
+  check('a success clears the last error', tStats.stats.health === null);
+}
+
+// 8. Queue order and overflow -------------------------------------------------
+{
+  const w = await wake({ stored: { larp_settings: { ...LIVE_SETTINGS, sensitivity: 0 }, larp_secrets: KEYS } });
+  const served = [];
+  const release = [];
+  globalThis.fetch = (url, opts) =>
+    new Promise((resolve) => {
+      served.push(JSON.parse(opts.body).state.post_text);
+      release.push(() => resolve(new Response(JSON.stringify(jevResponse()), { status: 200 })));
+    });
+  const post = (n) => ({ ...POST, post_text: `Post number ${n}: ${POST.post_text}` });
+  const responses = [];
+  for (let n = 0; n < 16; n++) responses.push(w.call({ type: 'ANALYZE_POST', post: post(n) }, CONTENT_SCRIPT));
+  await delay(20);
+  check('three requests run at once', served.length === 3);
+
+  // 13 queued behind them, room for 12: the oldest queued (post 3) is dropped
+  const dropped = await responses[3];
+  check('the oldest overflow request is dropped', dropped.ok && dropped.dropped === true && dropped.verdict === null);
+
+  release[0]();
+  await delay(20);
+  check('a freed slot serves the newest request first', served[3]?.startsWith('Post number 15:'), served[3]?.slice(0, 16));
+  while (release.length < 15) {
+    release[release.length - 1]?.();
+    await delay(5);
+  }
+  release.forEach((r) => r());
+  const all = await Promise.all(responses);
+  check('every request that was not dropped gets a verdict', all.filter((r) => r.verdict).length === 15 && all.filter((r) => r.dropped).length === 1);
 }
 
 console.log(failures === 0 ? '\nAll worker-state tests passed.' : `\n${failures} worker-state test(s) FAILED.`);

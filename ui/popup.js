@@ -40,8 +40,20 @@ async function refresh() {
   if (stOk) {
     $('stat-cache').textContent = stats.cacheSize ?? 0;
     $('stat-model').textContent = stats.lastModel ? `model: ${stats.lastModel}` : 'model: —';
-    if (stats.lastError) $('stat-model').title = stats.lastError;
+    showHealth(stats.health);
   }
+}
+
+/** The last provider failure, if any — the worker keeps it across sleeps. */
+function showHealth(health) {
+  const el = $('provider-error');
+  el.hidden = !health;
+  if (!health) return;
+  const until = health.open
+    ? ` Using heuristics until ${new Date(health.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`
+    : ' Badges fell back to heuristics.';
+  el.textContent = `${health.message.replace(/\.$/, '')}.${until}`;
+  el.title = health.detail || '';
 }
 
 function patch(patchObj) {
@@ -50,10 +62,12 @@ function patch(patchObj) {
 
 $('enabled').addEventListener('change', (e) => patch({ enabled: e.target.checked }));
 $('showGenuine').addEventListener('change', (e) => patch({ showGenuine: e.target.checked }));
+// Label follows the drag; the setting is saved once, on release. Each save
+// makes every LinkedIn tab rescan its visible posts.
 $('sensitivity').addEventListener('input', (e) => {
   $('sensitivity-value').textContent = Number(e.target.value).toFixed(1);
-  patch({ sensitivity: Number(e.target.value) });
 });
+$('sensitivity').addEventListener('change', (e) => patch({ sensitivity: Number(e.target.value) }));
 $('provider').addEventListener('change', (e) => {
   patch({ provider: e.target.value }).then(refresh);
 });

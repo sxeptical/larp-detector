@@ -1,8 +1,8 @@
 {
   "name": "larp-detector",
   "private": true,
-  "version": "0.1.4",
-  "description": "Dev tooling for the LARP Detector Chrome extension. Not used by the extension itself \u2014 Chrome ignores this file.",
+  "description": "Dev tooling for the LARP Detector Chrome extension. Not used by the extension itself — Chrome ignores this file. The version lives in manifest.json only.",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "preview": "node dev/preview.mjs",
@@ -10,9 +10,12 @@
     "test:worker": "node dev/test-worker-state.mjs",
     "test:headline": "node dev/test-headline-parser.mjs",
     "test:content": "node dev/test-content-script.mjs",
+    "test:client": "node dev/test-jev-client.mjs",
+    "test:taxonomy": "node dev/preview.mjs",
     "bundle:test": "node dev/build-test-bundle.mjs",
     "icons": "python3 dev/make-icons.py",
-    "test": "npm run test:headline && npm run smoke && npm run test:worker && npm run test:content",
-    "package": "sh dev/package.sh"
+    "test": "npm run test:headline && npm run smoke && npm run test:worker && npm run test:content && npm run test:client && npm run test:taxonomy",
+    "package": "sh dev/package.sh",
+    "lint": "sh dev/lint.sh"
   }
 }

@@ -71,7 +71,6 @@
   let mutationTimer = null;
   let scanTimer = null;
   let tornDown = false;
-  let localAnalyzerPromise = null;
 
   /** Debug counters — read from the console or the browser-control test harness. */
   const debug = (window.__larpDebug = {
@@ -150,7 +149,7 @@
     }
     setupIntersectionObserver();
     setupMutationObserver();
-    patchHistory();
+    watchNavigation();
     scan(); // starts the periodic scan if this page has posts
   }
 
@@ -226,16 +225,18 @@
     mutationObserver.observe(document.body, { childList: true, subtree: true });
   }
 
-  function patchHistory() {
-    for (const method of ['pushState', 'replaceState']) {
-      const original = history[method];
-      history[method] = function (...args) {
-        const result = original.apply(this, args);
-        setTimeout(scheduleScan, 500);
-        return result;
-      };
-    }
-    window.addEventListener('popstate', () => setTimeout(scheduleScan, 500));
+  /**
+   * SPA navigation. Patching history.pushState can't work here: the content
+   * script runs in an isolated world, so LinkedIn's own calls go to the page's
+   * copy and never reach a patch. The Navigation API's `navigate` event is
+   * dispatched on the shared object and covers push, replace, and traversal.
+   * Where it's missing, popstate catches back/forward and the mutation
+   * observer catches the rest.
+   */
+  function watchNavigation() {
+    const rescanSoon = () => setTimeout(scheduleScan, 500);
+    if (window.navigation?.addEventListener) window.navigation.addEventListener('navigate', rescanSoon);
+    else window.addEventListener('popstate', rescanSoon);
   }
 
   let scanScheduled = false;
@@ -274,8 +275,8 @@
       }
     }
     // The periodic scan only catches recycled nodes, so it idles on pages with
-    // no posts (messaging, settings…). The mutation observer and history patch
-    // call scan() again once posts appear.
+    // no posts (messaging, settings…). The mutation observer and navigation
+    // listener call scan() again once posts appear.
     if (found) startScanTimer();
     else stopScanTimer();
   }
@@ -347,10 +348,59 @@
   // actor chrome, so we parse the card's rendered lines. Durable against
   // LinkedIn's hashed-class churn; adjust the patterns when the layout shifts.
   // -------------------------------------------------------------------------
-  const RE_CHROME_LINE = /^(feed post|suggested|promoted|sponsored)$/i;
-  const RE_TIME_LINE = /^\d+(s|m|h|d|w|mo|y)(\s*[•·]\s*edited)?$/i;
-  const RE_DEGREE_LINE = /^[•·]\s*\d+(st|nd|rd|th)\+?$/i;
-  const RE_FOLLOW_LINE = /^[•·]?\s*(follow|following|connect|\+)$/i;
+  //
+  // LinkedIn is localized. The timestamp and connection-degree patterns are
+  // shape-based (a number plus a short unit; a bullet plus 1–3), so they hold
+  // in any language. Words that can't be matched by shape — "Promoted",
+  // "Follow" — come from per-locale lists. Those lists only match whole lines
+  // near the top of the card, so an extra or wrong entry costs nothing.
+  // Unlisted locales degrade to "no headline" and "not detected as promoted".
+  // Generic "ad" words (Anzeige, Reklam, 広告…) are left out on purpose: the
+  // headline sits within the first lines too, and could be exactly that word.
+  const PROMOTED_WORDS = [
+    'promoted', 'sponsored', // en
+    'gesponsert', // de
+    'sponsorisé', 'sponsorisée', 'promu', 'promue', // fr
+    'promocionado', 'promocionada', 'patrocinado', 'patrocinada', // es, pt
+    'promovido', 'promovida', // pt
+    'sponsorizzato', 'sponsorizzata', // it
+    'gepromoot', 'gesponsord', // nl
+    'promowane', 'sponsorowane', // pl
+    'sponsrad', 'sponset', 'sponsoreret', // sv, no, da
+    'sponsorlu', // tr
+    'disponsori', 'dipromosikan', // id
+    'プロモーション', // ja
+    '推广', '推廣', '赞助', '贊助', // zh
+    '프로모션', // ko
+  ];
+  const FOLLOW_WORDS = [
+    'follow', 'following', 'connect', // en
+    'folgen', 'vernetzen', // de
+    'suivre', 'se connecter', // fr
+    'seguir', 'siguiendo', 'seguindo', 'conectar', // es, pt
+    'segui', 'collegati', // it
+    'volgen', 'connectie maken', // nl
+    'obserwuj', // pl
+    'följ', 'følg', // sv, no/da
+    'takip et', // tr
+    'ikuti', // id
+    'フォロー', 'フォロー中', // ja
+    '关注', '關注', '已关注', // zh
+    '팔로우', '팔로잉', // ko
+  ];
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const wordAlternation = (words) => words.map(escapeRe).join('|');
+  const RE_PROMOTED_LINE = new RegExp(`^(${wordAlternation(PROMOTED_WORDS)})$`, 'iu');
+  /** "Promoted" inside a longer actor line; CJK has no word boundaries, so delimit by space/start/end. */
+  const RE_PROMOTED_WORD = new RegExp(`(^|[\\s•·|])(${wordAlternation(PROMOTED_WORDS)})($|[\\s•·|])`, 'iu');
+  const RE_CHROME_LINE = new RegExp(`^(feed post|suggested|${wordAlternation(PROMOTED_WORDS)})$`, 'iu');
+  // "2d", "1mo", "3 Std.", "1 mois", "3天", "21h • Edited", "21 h • Modifié".
+  // Shape alone also fits a body line like "5 tips"; the parser never skips
+  // past the first body line, so that can't eat the headline slot.
+  const RE_TIME_LINE = /^\d{1,3}\s?\p{L}{1,4}\.?(\s*[•·]\s*\p{L}[\p{L}\p{M} ]{0,20})?$/u;
+  // "• 3rd+", "• 2nd", "• 3.+", "• 3e et +", "• 2º", "• 3er+", "• 2촌"
+  const RE_DEGREE_LINE = /^[•·]\s*[1-3](?!\d)\S{0,4}(\s+\S{1,3}){0,2}$/u;
+  const RE_FOLLOW_LINE = new RegExp(`^[•·]?\\s*(${wordAlternation(FOLLOW_WORDS)}|\\+)$`, 'iu');
   const RE_SOCIAL_LINE = /(likes|liked|reposted|commented on|celebrates) this|and \d+ others/i;
   // Our own badge renders inside the card and pollutes innerText — filter it.
   // The pill is inline-flex, so it appears as ONE line: "LARP | 33%".
@@ -368,33 +418,43 @@
   /**
    * Headline = the line between "<name> [• 3rd+]" and the timestamp, e.g.
    *   Feed post / Suggested / Fathan Kartagama / • 3rd+ / <HEADLINE> / 2d / Follow
-   * Company pages have no headline line — then the next line is the post body,
-   * which we must not mistake for one.
+   * The connection-degree line is the anchor when present: it is shape-matched,
+   * so it holds in every locale, while the chrome and social-proof lines above
+   * the name are English-only patterns. Company pages have no degree line and
+   * no headline — then the next line is the post body, which we must not
+   * mistake for one.
    */
   function extractHeadlineFromLines(lines, postText) {
+    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const firstBodyLine = norm(postText.split('\n')[0]);
+    const isBody = (line) => {
+      const c = norm(line);
+      return Boolean(firstBodyLine && c && (c.startsWith(firstBodyLine.slice(0, 30)) || firstBodyLine.startsWith(c)));
+    };
+
     let i = 0;
-    while (i < lines.length && (RE_CHROME_LINE.test(lines[i]) || RE_SOCIAL_LINE.test(lines[i]))) i++;
-    i++; // skip the author name
+    const degree = lines.slice(0, 8).findIndex((l) => RE_DEGREE_LINE.test(l));
+    if (degree !== -1) {
+      i = degree;
+    } else {
+      while (i < lines.length && (RE_CHROME_LINE.test(lines[i]) || RE_SOCIAL_LINE.test(lines[i]))) i++;
+      i++; // skip the author name
+    }
     while (i < lines.length && (RE_DEGREE_LINE.test(lines[i]) || RE_CHROME_LINE.test(lines[i]))) i++;
-    while (i < lines.length && (RE_TIME_LINE.test(lines[i]) || RE_FOLLOW_LINE.test(lines[i]))) i++;
+    while (i < lines.length && !isBody(lines[i]) && (RE_TIME_LINE.test(lines[i]) || RE_FOLLOW_LINE.test(lines[i]))) i++;
     const candidate = lines[i] || '';
     if (!candidate || RE_TIME_LINE.test(candidate) || RE_FOLLOW_LINE.test(candidate)) return '';
 
     // Company posts: the "headline" slot holds the post body — reject that.
-    const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-    const firstBodyLine = norm(postText.split('\n')[0]);
-    const c = norm(candidate);
-    if (firstBodyLine && (c.startsWith(firstBodyLine.slice(0, 30)) || firstBodyLine.startsWith(c))) {
-      return '';
-    }
+    if (isBody(candidate)) return '';
     return candidate.slice(0, 200);
   }
 
   function isPromotedCard(el, lines) {
-    if (lines.slice(0, 4).some((l) => /^promoted$/i.test(l))) return true;
+    if (lines.slice(0, 4).some((l) => RE_PROMOTED_LINE.test(l))) return true;
     for (const sel of SELECTORS.actor) {
       const actorText = el.querySelector(sel)?.innerText?.slice(0, 200) || '';
-      if (/\bpromoted\b/i.test(actorText)) return true;
+      if (RE_PROMOTED_WORD.test(actorText)) return true;
     }
     return false;
   }
@@ -406,7 +466,7 @@
     let post_text = '';
     for (const sel of SELECTORS.text) {
       const node = el.querySelector(sel);
-      const text = node?.innerText?.trim() || '';
+      const text = node ? stripTrailingControls(node, node.innerText?.trim() || '') : '';
       if (text.length > post_text.length) post_text = text;
     }
     post_text = post_text
@@ -427,6 +487,19 @@
     if (!author_headline) author_headline = extractHeadlineFromLines(lines, post_text);
 
     return { urn, post_text, author_headline, media: extractMedia(el), isPromoted: isPromotedCard(el, lines) };
+  }
+
+  /**
+   * Drop the "…see more" expander from the end of the post text. It's a
+   * button inside the text box, so its own label is what to strip — in any
+   * locale. The English regex in extractPost stays as a fallback.
+   */
+  function stripTrailingControls(node, text) {
+    for (const control of node.querySelectorAll?.('button, [role="button"]') || []) {
+      const label = control.innerText?.trim();
+      if (label && text.endsWith(label)) text = text.slice(0, -label.length).replace(/\s*…?\s*$/, '');
+    }
+    return text;
   }
 
   /**
@@ -500,8 +573,10 @@
     if (!post) return;
 
     if (post.isPromoted) {
+      // The worker owns the sponsored verdict too; no "checking" pill, since
+      // there is nothing to analyze.
       analyzedNodeUrn.set(el, urn);
-      applyVerdict(el, urn, sponsored(), true, { store: true });
+      requestVerdict(el, urn, post, null);
       return;
     }
     if (!post.post_text || post.post_text.trim().length < 20) {
@@ -532,11 +607,23 @@
 
     debug.analyzed++;
     showAnalyzing(el, urn);
+    requestVerdict(el, urn, post, textKey);
+  }
 
+  /**
+   * Ask the worker, which falls back to heuristics itself when the provider
+   * fails. When the worker can't answer at all, or dropped the request from
+   * its queue because the post was long scrolled past, the card is left
+   * unmarked so the next scan asks again if it's still on screen.
+   */
+  function requestVerdict(el, urn, post, textKey) {
+    const forget = () => {
+      if (analyzedNodeUrn.get(el) === urn) analyzedNodeUrn.delete(el);
+    };
     const sent = safeSendMessage({ type: 'ANALYZE_POST', post }, (res) => {
       removeBadge(el, urn, 'analyzing');
-      if (!res?.ok) {
-        analyzeLocally(el, urn, post, textKey); // service worker unreachable → heuristics
+      if (!res?.ok || res.dropped) {
+        forget();
         return;
       }
       if (urnOf(el) !== urn) {
@@ -544,57 +631,16 @@
         // post re-badges instantly when it scrolls back into view.
         if (res.verdict) {
           verdictByUrn.set(urn, { verdict: res.verdict, show: res.show });
-          verdictByText.set(textKey, { verdict: res.verdict, show: res.show });
+          if (textKey) verdictByText.set(textKey, { verdict: res.verdict, show: res.show });
         }
         return;
       }
       applyVerdict(el, urn, res.verdict, res.show, { store: true, textKey });
     });
-    if (!sent) removeBadge(el, urn, 'analyzing');
-  }
-
-  /** Offline path: dynamic-import the heuristics + composer from the extension bundle. */
-  async function analyzeLocally(el, urn, post, textKey) {
-    if (!contextValid()) {
-      handleInvalidatedContext();
-      return;
+    if (!sent) {
+      removeBadge(el, urn, 'analyzing');
+      forget();
     }
-    try {
-      if (!localAnalyzerPromise) {
-        localAnalyzerPromise = Promise.all([
-          import(chrome.runtime.getURL('lib/heuristics.js')),
-          import(chrome.runtime.getURL('lib/verdict.js')),
-        ]).then(([h, v]) => ({ analyze: h.analyzeHeuristically, compose: v.composeVerdict, show: v.shouldShow }));
-      }
-      const { analyze, compose, show } = await localAnalyzerPromise;
-      const result = analyze(post);
-      const verdict = result
-        ? compose(result.answers, { model: result.model, usage: result.usage, source: 'offline-heuristic' })
-        : null;
-      if (!verdict) return;
-      if (urnOf(el) !== urn) {
-        verdictByUrn.set(urn, { verdict, show: show(verdict, settings) });
-        verdictByText.set(textKey, { verdict, show: show(verdict, settings) });
-        return;
-      }
-      applyVerdict(el, urn, verdict, show(verdict, settings), { store: true, textKey });
-    } catch (err) {
-      console.warn('[LARP] local analysis failed', err);
-    }
-  }
-
-  function sponsored() {
-    return {
-      kind: 'sponsored',
-      role: 'sponsored',
-      label: 'SPONSORED',
-      color: 'gold',
-      pct: null,
-      score: null,
-      source: 'platform',
-      model: null,
-      details: ['Paid placement — no LARP analysis performed'],
-    };
   }
 
   // -------------------------------------------------------------------------
@@ -605,7 +651,7 @@
   }
 
   function disposeBadge(badge) {
-    if (badge.matches(':hover, :focus')) hideHoverCard();
+    if (badge === hoverBadge) hideHoverCard();
     badge.remove();
   }
 
@@ -729,6 +775,8 @@
     badge.tabIndex = 0;
     badge.setAttribute('role', 'button');
     badge.setAttribute('aria-label', `${verdict.label}${typeof verdict.pct === 'number' ? `, ${verdict.pct}%` : ''}. Show details`);
+    badge.setAttribute('aria-expanded', 'false');
+    badge.setAttribute('aria-controls', HOVER_CARD_ID);
 
     const dot = document.createElement('span');
     dot.className = 'larp-badge__dot';
@@ -786,16 +834,31 @@
   // --- Hover card -------------------------------------------------------------
   // Lives in document.body, NOT inside the post card: anything rendered in the
   // card ends up in innerText and would change the post hash.
+  //
+  // Hover or focus previews it; click, Enter, or Space pins it open, which is
+  // the only way in for touch. A pinned card closes on a second press, Escape,
+  // a press elsewhere, blur, or scroll. Only one card exists at a time, so
+  // one id serves every pill's aria-describedby / aria-controls.
+  const HOVER_CARD_ID = 'larp-detector-card';
   let hoverCard = null;
+  let hoverBadge = null;
+  let hoverPinned = false;
 
   function hideHoverCard() {
     hoverCard?.remove();
     hoverCard = null;
+    if (hoverBadge) {
+      hoverBadge.removeAttribute?.('aria-describedby');
+      hoverBadge.setAttribute('aria-expanded', 'false');
+    }
+    hoverBadge = null;
+    hoverPinned = false;
   }
 
-  function showHoverCard(badge, verdict, tone) {
+  function showHoverCard(badge, verdict, tone, { pinned = false } = {}) {
     hideHoverCard();
     const card = document.createElement('div');
+    card.id = HOVER_CARD_ID;
     card.className = `larp-card larp-card--${tone}`;
     card.setAttribute('role', 'tooltip');
 
@@ -844,17 +907,47 @@
     card.style.left = `${left}px`;
     card.style.top = `${below ? r.bottom + 6 : r.top - card.offsetHeight - 6}px`;
     hoverCard = card;
+    hoverBadge = badge;
+    hoverPinned = pinned;
+    badge.setAttribute('aria-describedby', HOVER_CARD_ID);
+    badge.setAttribute('aria-expanded', String(pinned));
   }
 
   function attachHoverCard(badge, verdict, tone) {
-    const show = () => showHoverCard(badge, verdict, tone);
-    badge.addEventListener('mouseenter', show);
-    badge.addEventListener('focus', show);
-    badge.addEventListener('mouseleave', hideHoverCard);
-    badge.addEventListener('blur', hideHoverCard);
+    const preview = () => {
+      if (hoverBadge !== badge) showHoverCard(badge, verdict, tone);
+    };
+    const toggle = (e) => {
+      // The pill sits inside LinkedIn's card, which opens the post on click.
+      e.preventDefault();
+      e.stopPropagation();
+      if (hoverBadge === badge && hoverPinned) hideHoverCard();
+      else showHoverCard(badge, verdict, tone, { pinned: true });
+    };
+    badge.addEventListener('mouseenter', preview);
+    badge.addEventListener('focus', preview);
+    badge.addEventListener('mouseleave', () => {
+      if (hoverBadge === badge && !hoverPinned) hideHoverCard();
+    });
+    badge.addEventListener('blur', () => {
+      if (hoverBadge === badge) hideHoverCard();
+    });
+    badge.addEventListener('click', toggle);
+    badge.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') toggle(e);
+      else if (e.key === 'Escape' && hoverBadge === badge) hideHoverCard();
+    });
   }
 
   window.addEventListener('scroll', hideHoverCard, { passive: true, capture: true });
+  // A press anywhere but the pill closes a pinned card.
+  document.addEventListener?.(
+    'pointerdown',
+    (e) => {
+      if (hoverPinned && !hoverBadge?.contains(e.target)) hideHoverCard();
+    },
+    true
+  );
 
   function removeAllBadges() {
     hideHoverCard();

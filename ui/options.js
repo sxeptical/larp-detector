@@ -1,12 +1,8 @@
 /** LARP Detector — options page. */
 
-const $ = (id) => document.getElementById(id);
+import { DEFAULT_MODELS } from '../lib/jev-client.js';
 
-const DEFAULT_MODELS = {
-  typesafe: 'jev-latest',
-  openrouter: 'typesafe/jev-1.13',
-  'openrouter-chat': 'deepseek/deepseek-v4-flash',
-};
+const $ = (id) => document.getElementById(id);
 
 function send(message) {
   return new Promise((resolve) => {
@@ -25,7 +21,7 @@ function applyProviderVisibility() {
   $('model').placeholder = DEFAULT_MODELS[provider] || '';
   $('model-hint').textContent = isOpenRouter
     ? provider === 'openrouter'
-      ? 'Leave empty for typesafe/jev-1.13. Any model the Decisions router serves works.'
+      ? `Leave empty for ${DEFAULT_MODELS.openrouter}. Any model the Decisions router serves works.`
       : 'Leave empty for the default. Any OpenRouter chat model with structured output works, e.g. openai/gpt-5-nano.'
     : "Leave empty for the default. Pin the versioned ID (e.g. jev-1.13.0) once you've tuned the sensitivity.";
 }
@@ -92,12 +88,15 @@ $('test').addEventListener('click', async () => {
   }
 
   const v = res.verdict;
-  box.classList.add('result--ok');
+  // The worker answers with a heuristic verdict when the provider call fails;
+  // that is a failed test, not a pass.
+  box.classList.add(res.error ? 'result--bad' : 'result--ok');
   const lines = [
-    `ok — provider responded in ${res.latencyMs}ms`,
+    res.error ? `failed — ${res.error}` : `ok — provider responded in ${res.latencyMs}ms`,
     `source:  ${res.source}`,
     `model:   ${res.model || '—'}`,
   ];
+  if (res.error) lines.push('', 'Heuristic preview (what badges show until the provider recovers):');
   if (v) {
     lines.push('', `${v.label} · ${v.pct ?? '?'}%  (intensity ${v.score ?? '?'} / 4)`, ...v.details);
   }
