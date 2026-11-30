@@ -13,7 +13,7 @@
         <div class="head__sub">for LinkedIn</div>
       </div>
       <label class="switch" title="Enable / disable detection">
-        <input type="checkbox" id="enabled" />
+        <input type="checkbox" id="enabled" aria-label="Enable LARP Detector" />
         <span class="switch__slider"></span>
       </label>
     </header>
@@ -24,22 +24,22 @@
     </section>
 
     <section class="row">
-      <div class="row__label">
+      <label class="row__label" for="sensitivity">
         Sensitivity
         <span class="row__hint">show badges at intensity ≥ <b id="sensitivity-value">1.5</b></span>
-      </div>
+      </label>
       <input type="range" id="sensitivity" min="0" max="4" step="0.5" value="1.5" />
     </section>
 
     <section class="row row--inline">
       <label class="check">
         <input type="checkbox" id="showGenuine" />
-        <span>Also badge the <b>REAL ONE</b>s</span>
+        <span>Also badge <b>REAL</b> posts</span>
       </label>
     </section>
 
     <section class="row">
-      <div class="row__label">Provider</div>
+      <label class="row__label" for="provider">Provider</label>
       <select id="provider">
         <option value="typesafe">TypeSafe — Jev direct</option>
         <option value="openrouter">OpenRouter — Jev (Decisions)</option>

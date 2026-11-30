@@ -29,9 +29,14 @@ const DEFAULT_SETTINGS = {
 };
 
 const CACHE_LIMIT = 2000;
+const PERSIST_DEBOUNCE_MS = 1500;
+const PERSIST_BATCH_SIZE = 10;
 const CONCURRENCY = 3;
 /** Queued requests beyond this are dropped, oldest first — those posts are long scrolled past. */
 const MAX_PENDING = 12;
+const MAX_TEXT_CHARS = 2000;
+const MAX_HEADLINE_CHARS = 200;
+const MAX_MEDIA_CHARS = 400;
 
 /**
  * Account-level failures: every call would fail the same way until the user
@@ -94,7 +99,10 @@ async function saveSettings(patch) {
     if (field in patch) settings = { ...settings, [field]: patch[field] };
   }
   await persistSettings();
-  if (provider(settings) !== providerBefore) setHealth(null);
+  if (provider(settings) !== providerBefore) {
+    stats.lastModel = null;
+    setHealth(null);
+  }
   broadcastSettings();
 }
 
@@ -153,9 +161,10 @@ function isExtensionPage(sender) {
 // Verdict cache — keyed by a hash of (post text + author headline)
 // ---------------------------------------------------------------------------
 
-const cache = new Map(); // key -> { verdict, ts, model }
-let cacheLoaded = false;
+const cache = new Map(); // key -> { verdict, ts, model } (insertion order = LRU)
+let cacheReady = null;
 let persistTimer = null;
+let dirtyWrites = 0;
 /** Bumped by CLEAR_CACHE so requests already in flight don't write back. */
 let cacheGeneration = 0;
 
@@ -185,35 +194,55 @@ function cacheKey({ post_text, author_headline, media }, s) {
   return `${CACHE_VERSION}:${engineTag(s)}:${fnv1a(`${author_headline || ''}\u0000${post_text || ''}\u0000${media || ''}`)}`;
 }
 
-async function ensureCacheLoaded() {
-  if (cacheLoaded) return;
+function ensureCacheLoaded() {
+  cacheReady ??= loadCache().catch((err) => {
+    cacheReady = null;
+    throw err;
+  });
+  return cacheReady;
+}
+
+async function loadCache() {
   const stored = await chrome.storage.local.get(STORAGE_KEYS.cache);
   const obj = stored[STORAGE_KEYS.cache] || {};
   let dropped = 0;
-  for (const [k, v] of Object.entries(obj)) {
+  // Insert oldest first so Map iteration order tracks LRU eviction order.
+  const entries = Object.entries(obj).sort((a, b) => (a[1]?.ts || 0) - (b[1]?.ts || 0));
+  for (const [k, v] of entries) {
     // Entries from an older key format or question set can never be hit again.
     if (k.startsWith(`${CACHE_VERSION}:`) && v?.verdict?.source !== FALLBACK_SOURCE) cache.set(k, v);
     else dropped++;
   }
-  cacheLoaded = true;
   if (dropped) persistCacheSoon();
 }
 
 function pruneCache() {
-  if (cache.size <= CACHE_LIMIT) return;
-  const entries = [...cache.entries()].sort((a, b) => a[1].ts - b[1].ts);
-  for (const [k] of entries.slice(0, cache.size - CACHE_LIMIT)) cache.delete(k);
+  while (cache.size > CACHE_LIMIT) {
+    cache.delete(cache.keys().next().value);
+  }
+}
+
+function flushCache() {
+  clearTimeout(persistTimer);
+  persistTimer = null;
+  dirtyWrites = 0;
+  chrome.storage.local
+    .set({ [STORAGE_KEYS.cache]: Object.fromEntries(cache) })
+    .catch((err) => console.warn('[LARP] could not persist verdict cache:', err));
 }
 
 function persistCacheSoon() {
   // Prune now, not in the timer: MV3 can kill the worker before it fires.
   pruneCache();
+  dirtyWrites++;
+  // Continuous scrolling can keep resetting the debounce timer; flush every
+  // PERSIST_BATCH_SIZE writes so verdicts aren't lost if MV3 suspends the worker.
+  if (dirtyWrites >= PERSIST_BATCH_SIZE) {
+    flushCache();
+    return;
+  }
   clearTimeout(persistTimer);
-  persistTimer = setTimeout(async () => {
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.cache]: Object.fromEntries(cache),
-    });
-  }, 1500);
+  persistTimer = setTimeout(flushCache, PERSIST_DEBOUNCE_MS);
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +305,20 @@ const stats = {
  * the worker sleeps, and mirrored on the toolbar icon.
  */
 let health = null;
+let healthTimer = null;
+
+function scheduleHealthIconClear(h) {
+  clearTimeout(healthTimer);
+  healthTimer = null;
+  if (!h?.until) return;
+  const remaining = h.until - Date.now();
+  if (remaining <= 0) return;
+  healthTimer = setTimeout(() => {
+    healthTimer = null;
+    showHealthOnIcon(health);
+  }, remaining);
+  healthTimer.unref?.();
+}
 
 async function loadHealth() {
   try {
@@ -284,6 +327,8 @@ async function loadHealth() {
   } catch {
     health = null;
   }
+  showHealthOnIcon(health);
+  scheduleHealthIconClear(health);
 }
 
 function setHealth(next) {
@@ -297,13 +342,14 @@ function setHealth(next) {
     // storage.session unavailable: the in-memory copy still drives the breaker
   }
   showHealthOnIcon(next);
+  scheduleHealthIconClear(next);
 }
 
 /** A red "!" on the toolbar icon while the breaker is open; the tooltip says why. */
 function showHealthOnIcon(h) {
   const action = chrome.action;
   if (!action) return;
-  const open = Boolean(h?.until);
+  const open = Boolean(h?.until && h.until > Date.now());
   try {
     action.setBadgeText({ text: open ? '!' : '' })?.catch?.(() => {});
     if (open) action.setBadgeBackgroundColor({ color: '#d93025' })?.catch?.(() => {});
@@ -355,27 +401,33 @@ function heuristicFallback(post, error) {
   return { ...result, source: FALLBACK_SOURCE, error };
 }
 
+function normalizePost(post) {
+  return {
+    post_text: String(post?.post_text || '').slice(0, MAX_TEXT_CHARS),
+    author_headline: String(post?.author_headline || '').slice(0, MAX_HEADLINE_CHARS),
+    media: String(post?.media || '').slice(0, MAX_MEDIA_CHARS),
+  };
+}
+
 /**
  * `s` is a settings snapshot, so a call queued under one engine can't run
  * under another. `bypassBreaker` is for the options page's Test connection,
  * which must reach the provider even while the breaker is open.
  */
 async function analyzeRaw(post, s, { bypassBreaker = false } = {}) {
+  const input = normalizePost(post);
   // Provider chosen in settings; heuristics double as mock mode and fallback.
   if (s.provider === 'mock' || !providerApiKey(s)) {
-    const result = analyzeHeuristically(post);
+    const result = analyzeHeuristically(input);
     if (!result) return null;
     return { ...result, source: 'heuristic' };
   }
 
   const engine = engineTag(s);
-  if (!bypassBreaker && breakerOpen(engine)) return heuristicFallback(post, health.message);
+  if (!bypassBreaker && breakerOpen(engine)) return heuristicFallback(input, health.message);
 
   try {
-    const result = await callJev(
-      { post_text: post.post_text, author_headline: post.author_headline, media: String(post.media || '').slice(0, 400) },
-      s
-    );
+    const result = await callJev(input, s);
     stats.sessionCalls++;
     stats.lastModel = result.model;
     stats.lastError = null;
@@ -385,28 +437,34 @@ async function analyzeRaw(post, s, { bypassBreaker = false } = {}) {
     stats.lastError = err.message || String(err);
     console.warn('[LARP] Jev call failed, falling back to heuristics:', err);
     recordProviderFailure(err, engine);
-    return heuristicFallback(post, health.message);
+    return heuristicFallback(input, health.message);
   }
 }
 
 async function analyzePost(post) {
+  if (!post || typeof post !== 'object') return null;
   if (post.isPromoted) {
     return { verdict: sponsoredVerdict(), show: true, cached: false };
   }
-  if (!post.post_text || post.post_text.trim().length < 20) {
+  const input = normalizePost(post);
+  if (input.post_text.trim().length < 20) {
     return null; // nothing to judge
   }
 
   await ensureCacheLoaded();
   const snapshot = settings;
-  const key = cacheKey(post, snapshot);
+  const key = cacheKey(input, snapshot);
 
   const generation = cacheGeneration;
   let entry = cache.get(key);
   const wasCached = Boolean(entry);
-  if (!entry) {
+  if (entry) {
+    // Refresh LRU position.
+    cache.delete(key);
+    cache.set(key, entry);
+  } else {
     if (!inflight.has(key)) {
-      const promise = enqueue(() => analyzeRaw(post, snapshot))
+      const promise = enqueue(() => analyzeRaw(input, snapshot))
         .then((result) => {
           if (result === DROPPED) return DROPPED;
           if (!result) return null;
@@ -415,7 +473,16 @@ async function analyzePost(post) {
             usage: result.usage,
             source: result.source,
           });
-          return verdict ? { verdict, ts: Date.now(), model: result.model } : null;
+          if (!verdict) return null;
+          const next = { verdict, ts: Date.now(), model: result.model };
+          // A fallback verdict means the provider hiccuped; caching it would pin
+          // the noisy heuristic answer to this post long after the provider recovers.
+          if (verdict.source !== FALLBACK_SOURCE && generation === cacheGeneration) {
+            cache.delete(key);
+            cache.set(key, next);
+            persistCacheSoon();
+          }
+          return next;
         })
         .finally(() => {
           if (inflight.get(key) === promise) inflight.delete(key);
@@ -424,12 +491,6 @@ async function analyzePost(post) {
     }
     entry = await inflight.get(key);
     if (entry === DROPPED) return { verdict: null, show: false, cached: false, dropped: true };
-    // A fallback verdict means the provider hiccuped; caching it would pin the
-    // noisy heuristic answer to this post long after the provider recovers.
-    if (entry && entry.verdict.source !== FALLBACK_SOURCE && generation === cacheGeneration) {
-      cache.set(key, entry);
-      persistCacheSoon();
-    }
   }
 
   if (!entry?.verdict) return null;
@@ -483,6 +544,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
         case 'GET_STATS': {
           await ensureCacheLoaded();
+          showHealthOnIcon(health);
           sendResponse({
             ok: true,
             stats: {
@@ -501,6 +563,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           cacheGeneration++;
           inflight.clear();
           clearTimeout(persistTimer);
+          persistTimer = null;
+          dirtyWrites = 0;
           cache.clear();
           await chrome.storage.local.remove(STORAGE_KEYS.cache);
           broadcastToTabs({ type: 'CACHE_CLEARED' });

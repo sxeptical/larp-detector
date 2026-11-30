@@ -117,6 +117,7 @@ globalThis.chrome = {
   },
   tabs: { query: async () => [], sendMessage: async () => {} },
   runtime: {
+    id: 'smoke',
     getURL: (path) => `chrome-extension://smoke/${path}`,
     onMessage: {
       addListener: (fn) => {
@@ -132,7 +133,7 @@ if (!messageHandler) throw new Error('service worker never registered a message 
 
 function call(message) {
   return new Promise((resolve) => {
-    messageHandler(message, { url: 'chrome-extension://smoke/ui/popup.html' }, resolve);
+    messageHandler(message, { id: 'smoke', url: 'chrome-extension://smoke/ui/popup.html' }, resolve);
   });
 }
 
@@ -294,6 +295,14 @@ check('costume headline over real work stays REAL', costumeOverWork?.kind === 'g
 const costumeOverNothing = composeVerdict(answersWith({ work_shown: 0.1, image_crafted: 0.6, headline_larp: 0.9, headline_supported: 0.1 }, 1.5), { source: 'jev' });
 check('costume headline over an empty post is LARP', costumeOverNothing?.kind === 'larp', `${costumeOverNothing?.kind} ${costumeOverNothing?.score}`);
 check('coin-flip LARP verdicts are hidden', !shouldShow({ kind: 'larp', pct: 45, score: 2.2 }, { sensitivity: 1.5 }));
+const newsWarm = composeVerdict(answersWith({ news_report: 1.0, image_crafted: 0.4, work_shown: 0 }, 0.6), { source: 'jev' });
+check('relayed news with mild selfFocus stays REAL (persona damped by newsRelief)', newsWarm?.kind === 'genuine', `${newsWarm?.kind} ${newsWarm?.score}`);
+const satireMock = composeVerdict(answersWith({ is_satire: 0.9, image_crafted: 0.9, work_shown: 0 }, 3.0), { source: 'jev' });
+check('satire exemption keeps high REAL confidence despite image_crafted', satireMock?.kind === 'genuine' && satireMock.pct >= 85, `${satireMock?.label} ${satireMock?.pct}%`);
+const midBait = composeVerdict(answersWith({ stat_farming: 0.7 }, 1.0), { source: 'jev' });
+check('stat_farming in (0.6, 0.8] emits only one bait detail line', midBait?.details.filter((d) => /engagement bait/i.test(d)).length === 1, midBait?.details.join(' | '));
+const midAi = composeVerdict(answersWith({ is_ai_written: 0.8, work_shown: 0.4 }, 1.0), { source: 'jev' });
+check('template-like writing emits only one AI/phrasing detail line', midAi?.details.filter((d) => /template-like|generic phrasing/i.test(d)).length === 1, midAi?.details.join(' | '));
 const { analyzeHeuristically } = await import('../lib/heuristics.js');
 const h = analyzeHeuristically({ post_text: 'So exhausted from all the keynotes this month. Grateful, but my voice is gone. Who else is running on fumes?', author_headline: '' });
 check('heuristics flag a complaint-based humblebrag', h?.answers?.humblebrag?.noul > 0.7, String(h?.answers?.humblebrag?.noul));

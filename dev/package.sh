@@ -20,6 +20,7 @@ echo "$OUT"
 # data-collection declaration. Host permissions are granted at install from
 # Firefox 127 on, hence the minimum version.
 STAGE=$(mktemp -d)
+trap 'rm -rf "$STAGE"' EXIT
 cp -R $FILES "$STAGE/"
 node -e '
   const m = require("./manifest.json");

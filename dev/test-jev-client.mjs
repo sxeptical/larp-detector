@@ -74,6 +74,21 @@ const chatReply = (content) => new Response(JSON.stringify({ model: 'm', choices
   globalThis.fetch = async () => chatReply(fullAnswer());
   const ok = await callJev(STATE, CHAT_SETTINGS);
   check('a complete reply maps to answers', ok.answers.larp_intensity.score === 2 && ok.answers.work_shown.noul === 0.2);
+
+  // A model that refuses json_schema is remembered so later calls skip the failing 400/422
+  const seenFormats = [];
+  globalThis.fetch = async (url, opts) => {
+    const { response_format } = JSON.parse(opts.body);
+    seenFormats.push(response_format.type);
+    if (response_format.type === 'json_schema') {
+      return new Response('schema not supported', { status: 422 });
+    }
+    return chatReply(fullAnswer());
+  };
+  const legacyModelSettings = { ...CHAT_SETTINGS, model: 'vendor/legacy-json-only' };
+  await callJev(STATE, legacyModelSettings);
+  await callJev(STATE, legacyModelSettings);
+  check('json_schema refusal is cached per model', seenFormats.join(',') === 'json_schema,json_object,json_object', seenFormats.join(','));
 }
 
 // --- fetchWithRetry -----------------------------------------------------------
@@ -94,9 +109,14 @@ const chatReply = (content) => new Response(JSON.stringify({ model: 'm', choices
   check('a stalled body times out', err instanceof JevError && /Timed out/.test(err.message), err?.message);
   check('...within the timeout, not never', Date.now() - started < 1000, `${Date.now() - started}ms`);
 
-  globalThis.fetch = async () => new Response('slow down', { status: 429, headers: { 'retry-after': '120' } });
-  const limited = await rejection(fetchWithRetry('https://example.test', {}, { retries: 0 }));
+  let limitedCalls = 0;
+  globalThis.fetch = async () => {
+    limitedCalls++;
+    return new Response('slow down', { status: 429, headers: { 'retry-after': '120' } });
+  };
+  const limited = await rejection(fetchWithRetry('https://example.test', {}));
   check('a 429 carries Retry-After', limited?.status === 429 && limited.retryAfterMs === 120_000, `${limited?.status} ${limited?.retryAfterMs}`);
+  check('a 429 with long Retry-After is not retried in place', limitedCalls === 1, `calls=${limitedCalls}`);
 
   globalThis.fetch = async () => new Response('bad key', { status: 401 });
   let calls = 0;

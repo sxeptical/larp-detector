@@ -58,6 +58,7 @@ function makeEl(tag = 'div', attrs = {}) {
     },
     classList: {
       add: (...cs) => cs.forEach((c) => classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => classes.delete(c)),
       contains: (c) => classes.has(c),
     },
     getAttribute: (k) => attrs[k] ?? null,
@@ -181,6 +182,8 @@ globalThis.window = {
 const documentListeners = {};
 globalThis.document = {
   body: main,
+  documentElement: makeEl('html'),
+  hidden: false,
   createElement: (tag) => makeEl(tag),
   querySelectorAll: (sel) => FEED_ROOTS[sel] ?? main.querySelectorAll(sel),
   addEventListener: (ev, fn) => (documentListeners[ev] = fn),
@@ -191,6 +194,7 @@ globalThis.IntersectionObserver = class {
     ioCallback = cb;
   }
   observe() {}
+  unobserve() {}
   disconnect() {}
 };
 let mutationCallback = null;
@@ -317,7 +321,40 @@ const rect = (left, top, width, height) => () => ({ left, top, width, height, ri
   intervalFn();
   check('a pill dropped by a re-render is restored on rescan', Boolean(pillOf(card)));
   check('...without another ANALYZE_POST call', analyzedUrns.length === 0, analyzedUrns.join(','));
+
+  // Pill dropped while the stamp survives: pill must still be restored without re-slamming
+  const survivingStamp = card.querySelectorAll('.larp-badge').find((b) => b.classList.contains('larp-stamp'));
+  pillOf(card).remove();
+  intervalFn();
+  check('a pill dropped while its stamp survives is restored', Boolean(pillOf(card)));
+  check('...preserving the existing stamp', card.querySelectorAll('.larp-badge').find((b) => b.classList.contains('larp-stamp')) === survivingStamp);
+
+  // Switching provider with same rounded pct refreshes the pill & hover details
+  respond = () => ({
+    ok: true,
+    show: true,
+    verdict: { kind: 'larp', label: 'LARP', pct: 80, estimated: true, score: 3.1, source: 'heuristic', details: ['Source: heuristic'] },
+  });
+  runtimeListener({ type: 'SETTINGS_CHANGED', settings: { enabled: true, showGenuine: false, sensitivity: 1.5, provider: 'mock' } });
+  const updatedPill = pillOf(card);
+  check('changed verdict source/estimated refreshes pill text', updatedPill?.querySelectorAll('*') !== null && updatedPill?.dataset.sig?.includes('|1|3.1|heuristic'), updatedPill?.dataset.sig);
+  respond = null;
   card.remove();
+}
+
+// Pure repost (no outer text box) must not steal inner post's text with outer headline
+{
+  const repost = makeEl('div', { componentkey: 'update-card-focus-repost' });
+  repost._top = 100;
+  repost._bottom = 300;
+  repost.innerText = 'Feed post\nBob Reposter\n• 2nd\nVisionary CEO\n1h\nFollow\nInner post body over twenty chars.';
+  const inner = makePostCard('update-card-focus-repost-inner', 'Inner post body over twenty chars.');
+  repost.appendChild(inner);
+  root.appendChild(repost);
+  analyzedUrns.length = 0;
+  ioCallback([{ isIntersecting: true, target: repost }]);
+  check('pure repost without outer commentary does not mix outer headline with inner text', !analyzedUrns.includes('update-card-focus-repost'));
+  repost.remove();
 }
 
 // Card seen before its text rendered: retried, not skipped forever ----------
@@ -424,9 +461,32 @@ const rect = (left, top, width, height) => () => ({ left, top, width, height, ri
 
   pill.dispatch('keydown', { key: ' ' });
   check('Space opens it too', Boolean(detailsCard()));
+  documentListeners.pointerdown({ target: detailsCard() });
+  check('a press inside a pinned card keeps it open (allows copying)', Boolean(detailsCard()));
+  documentListeners.keydown({ key: 'Escape' });
+  check('document Escape closes a pinned card even without pill focus', !detailsCard());
+
+  pill.dispatch('keydown', { key: ' ' });
   documentListeners.pointerdown({ target: main });
   check('a press elsewhere closes a pinned card', !detailsCard());
   card.remove();
+}
+
+// Hidden tab pauses periodic scan; returning to visible restarts it ----------
+{
+  document.hidden = true;
+  documentListeners.visibilitychange?.();
+  check('hidden tab stops the periodic scan', activeIntervals.size === 0);
+  document.hidden = false;
+  documentListeners.visibilitychange?.();
+  check('visible tab restarts the periodic scan', activeIntervals.size === 1);
+}
+
+// Disabling removes .larp-post-anchor from cards ------------------------------
+{
+  runtimeListener({ type: 'SETTINGS_CHANGED', settings: { enabled: false, showGenuine: false, sensitivity: 1.5 } });
+  check('disabling removes larp-post-anchor class from cards', !outerReshare.classList.contains('larp-post-anchor'));
+  runtimeListener({ type: 'SETTINGS_CHANGED', settings: { enabled: true, showGenuine: false, sensitivity: 1.5 } });
 }
 
 // Page without posts (messaging, settings…): the periodic scan stops

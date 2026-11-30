@@ -10,7 +10,10 @@
       <h1><img src="../icons/icon-32.png" alt="" width="26" height="26" /> LARP Detector <span>options</span></h1>
 
       <section class="card">
-        <h2>Provider &amp; key</h2>
+        <div class="card__head">
+          <h2>Provider &amp; key</h2>
+          <span id="save-status" class="save-status" aria-live="polite"></span>
+        </div>
         <p class="muted">
           <b>TypeSafe</b> runs Jev itself — fastest and cheapest
           (<a href="https://typesafe.ai" target="_blank" rel="noreferrer">typesafe.ai</a>,
@@ -48,7 +51,7 @@
           <p class="muted">Used for both OpenRouter providers. <b>Jev via Decisions API</b> (default <code>typesafe/jev-1.13</code>) is the real model at the same $0.042/M pricing — alpha, so it may require access on your account. The <b>chat-model estimate</b> runs the question set through a structured-output chat model instead (default <code>deepseek/deepseek-v4-flash</code>).</p>
         </div>
 
-        <div class="field">
+        <div class="field" id="model-field">
           <label for="model">Model</label>
           <input type="text" id="model" placeholder="jev-latest" spellcheck="false" />
           <p class="muted" id="model-hint">Leave empty for the provider default. For TypeSafe, pin the versioned ID (e.g. <code>jev-1.13.0</code>) once you've tuned the sensitivity.</p>

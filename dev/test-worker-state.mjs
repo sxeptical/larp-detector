@@ -13,9 +13,10 @@
  *  - the queue serves the newest request first and drops the oldest overflow
  */
 
-const EXT_URL = 'chrome-extension://test/';
-const EXTENSION_PAGE = { url: `${EXT_URL}ui/popup.html` };
-const CONTENT_SCRIPT = { url: 'https://www.linkedin.com/feed/', tab: { id: 7 } };
+const EXT_ID = 'test-ext';
+const EXT_URL = `chrome-extension://${EXT_ID}/`;
+const EXTENSION_PAGE = { id: EXT_ID, url: `${EXT_URL}ui/popup.html` };
+const CONTENT_SCRIPT = { id: EXT_ID, url: 'https://www.linkedin.com/feed/', tab: { id: 7 } };
 
 const nouls = (overrides = {}) => ({
   work_shown: 0.9,
@@ -154,6 +155,7 @@ async function wake({ stored = {}, session = new Map(), latencyMs = 0, providerO
       },
     },
     runtime: {
+      id: EXT_ID,
       getURL: (path) => `${EXT_URL}${path}`,
       onMessage: { addListener: (fn) => (env.handler = fn) },
     },
@@ -235,15 +237,32 @@ for (const [layout, seed] of Object.entries(LAYOUTS)) {
       larp_settings: LIVE_SETTINGS,
       larp_verdict_cache: {
         'tax-5-abc123': { ...fresh, verdict: { ...fresh.verdict, source: 'heuristic-fallback' } }, // old key format
-        'tax-5.c1:typesafe:jev-latest:stale': fresh, // older composer rules
-        'tax-5.c2:typesafe:jev-latest:good': fresh,
-        'tax-5.c2:typesafe:jev-latest:bad': { ...fresh, verdict: { ...fresh.verdict, source: 'heuristic-fallback' } },
+        'tax-5.c2:typesafe:jev-latest:stale': fresh, // older composer rules
+        'tax-5.c3:typesafe:jev-latest:good': fresh,
+        'tax-5.c3:typesafe:jev-latest:bad': { ...fresh, verdict: { ...fresh.verdict, source: 'heuristic-fallback' } },
         'tax-2:typesafe:jev-latest:old': fresh, // older question set
       },
     },
   });
   const stats = await w.call({ type: 'GET_STATS' });
   check('cache load keeps only current-format, non-fallback entries', stats.stats.cacheSize === 1, `cacheSize=${stats.stats.cacheSize}`);
+}
+
+// 4b. Cold-start CLEAR_CACHE waits for the single boot cache load ------------
+{
+  const fresh = { verdict: { kind: 'larp', label: 'LARP', score: 3, pct: 80, source: 'jev', details: [] }, ts: 1, model: 'm' };
+  const w = await wake({
+    latencyMs: 30,
+    stored: {
+      larp_settings: LIVE_SETTINGS,
+      larp_verdict_cache: { 'tax-5.c3:typesafe:jev-latest:good': fresh },
+    },
+  });
+  // Fire CLEAR_CACHE immediately while boot's cache load is still in flight
+  await w.call({ type: 'CLEAR_CACHE' });
+  await delay(50);
+  const stats = await w.call({ type: 'GET_STATS' });
+  check('cold-start CLEAR_CACHE is not repopulated by boot cache load', stats.stats.cacheSize === 0, `cacheSize=${stats.stats.cacheSize}`);
 }
 
 // 5. Keys stay out of content scripts ----------------------------------------
@@ -263,8 +282,10 @@ for (const [layout, seed] of Object.entries(LAYOUTS)) {
   const secretsFromOptions = await w.call({ type: 'GET_SECRETS' });
   check('GET_SECRETS works for extension pages', secretsFromOptions.ok && secretsFromOptions.secrets.apiKey === KEYS.apiKey);
   // options_ui.open_in_tab: the options page messages from inside a tab.
-  const optionsInTab = await w.call({ type: 'GET_SECRETS' }, { url: `${EXT_URL}ui/options.html`, tab: { id: 3 } });
+  const optionsInTab = await w.call({ type: 'GET_SECRETS' }, { id: EXT_ID, url: `${EXT_URL}ui/options.html`, tab: { id: 3 } });
   check('options page opened in a tab counts as an extension page', optionsInTab.ok && optionsInTab.secrets.apiKey === KEYS.apiKey);
+  const foreignExt = await w.call({ type: 'GET_SECRETS' }, { id: 'other-ext', url: `${EXT_URL}ui/options.html` });
+  check('foreign extension id is refused for GET_SECRETS', foreignExt.ok === false && !JSON.stringify(foreignExt).includes('REAL_KEY'));
 
   const stats = await w.call({ type: 'GET_STATS' });
   check('GET_STATS has no key material', !JSON.stringify(stats).includes('REAL_KEY'));
@@ -383,6 +404,7 @@ for (const [layout, seed] of Object.entries(LAYOUTS)) {
   const woken = await wake({ stored: Object.fromEntries(w.store), session, providerOk: false, failStatus: 401 });
   await woken.call({ type: 'ANALYZE_POST', post: other }, CONTENT_SCRIPT);
   check('the breaker survives the worker sleeping', woken.fetchCalls === 0, `fetchCalls=${woken.fetchCalls}`);
+  check('the toolbar icon is restored on wake while breaker is open', woken.badge.text === '!');
   const wokenStats = await woken.call({ type: 'GET_STATS' });
   check('...and so does the error the popup shows', /API key rejected/.test(wokenStats.stats.health?.message || ''));
 
@@ -396,6 +418,14 @@ for (const [layout, seed] of Object.entries(LAYOUTS)) {
   const after = await woken.call({ type: 'ANALYZE_POST', post: other }, CONTENT_SCRIPT);
   check('...and the provider is called again', after.verdict?.source === 'jev' && woken.fetchCalls === 2);
 
+  // An expired breaker clears the toolbar icon on wake/stats
+  const expiredSession = new Map([
+    ['larp_provider_health', { engine: 'typesafe:jev-latest', status: 401, message: 'API key rejected', at: Date.now() - 10_000, until: Date.now() - 1000 }],
+  ]);
+  const expired = await wake({ stored: Object.fromEntries(w.store), session: expiredSession, providerOk: true });
+  await expired.call({ type: 'GET_STATS' });
+  check('expired breaker does not show the toolbar "!" badge', expired.badge.text === '');
+
   // Transient failures fall back without opening the breaker
   const t = await wake({ stored, providerOk: false, failStatus: 400 });
   await t.call({ type: 'ANALYZE_POST', post: POST }, CONTENT_SCRIPT);
@@ -407,36 +437,55 @@ for (const [layout, seed] of Object.entries(LAYOUTS)) {
   check('a success clears the last error', tStats.stats.health === null);
 }
 
-// 8. Queue order and overflow -------------------------------------------------
+// 8. Queue order, overflow, and input clamping --------------------------------
 {
   const w = await wake({ stored: { larp_settings: { ...LIVE_SETTINGS, sensitivity: 0 }, larp_secrets: KEYS } });
   const served = [];
   const release = [];
   globalThis.fetch = (url, opts) =>
     new Promise((resolve) => {
-      served.push(JSON.parse(opts.body).state.post_text);
+      served.push(JSON.parse(opts.body).state);
       release.push(() => resolve(new Response(JSON.stringify(jevResponse()), { status: 200 })));
     });
   const post = (n) => ({ ...POST, post_text: `Post number ${n}: ${POST.post_text}` });
   const responses = [];
   for (let n = 0; n < 16; n++) responses.push(w.call({ type: 'ANALYZE_POST', post: post(n) }, CONTENT_SCRIPT));
-  await delay(20);
+  await flushWorkerTurns();
   check('three requests run at once', served.length === 3);
 
   // 13 queued behind them, room for 12: the oldest queued (post 3) is dropped
-  const dropped = await responses[3];
+  const dropped = await withTimeout(responses[3], 5000, 'dropped request to settle');
   check('the oldest overflow request is dropped', dropped.ok && dropped.dropped === true && dropped.verdict === null);
 
   release[0]();
-  await delay(20);
-  check('a freed slot serves the newest request first', served[3]?.startsWith('Post number 15:'), served[3]?.slice(0, 16));
+  await flushWorkerTurns();
+  check('a freed slot serves the newest request first', served[3]?.post_text.startsWith('Post number 15:'), served[3]?.post_text.slice(0, 16));
   while (release.length < 15) {
     release[release.length - 1]?.();
-    await delay(5);
+    await flushWorkerTurns({ turns: 5 });
   }
   release.forEach((r) => r());
-  const all = await Promise.all(responses);
+  const all = await withTimeout(Promise.all(responses), 5000, 'all queued requests to settle');
   check('every request that was not dropped gets a verdict', all.filter((r) => r.verdict).length === 15 && all.filter((r) => r.dropped).length === 1);
+
+  // Oversized post_text and author_headline are clamped before hitting the API
+  served.length = 0;
+  release.length = 0;
+  const huge = {
+    urn: 'huge',
+    post_text: 'x'.repeat(5000),
+    author_headline: 'y'.repeat(1000),
+    media: 'z'.repeat(1000),
+  };
+  const hugePromise = w.call({ type: 'ANALYZE_POST', post: huge }, CONTENT_SCRIPT);
+  await flushWorkerTurns();
+  release[0]?.();
+  await withTimeout(hugePromise, 5000, 'clamped post to settle');
+  check(
+    'worker clamps oversized post_text, author_headline, and media',
+    served[0]?.post_text.length === 2000 && served[0]?.author_headline.length === 200 && served[0]?.media.length === 400,
+    `${served[0]?.post_text.length}/${served[0]?.author_headline.length}/${served[0]?.media.length}`
+  );
 }
 
 console.log(failures === 0 ? '\nAll worker-state tests passed.' : `\n${failures} worker-state test(s) FAILED.`);

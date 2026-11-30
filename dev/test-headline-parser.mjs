@@ -51,6 +51,12 @@ const CASES = [
     expect: 'Venture Builder & Investor',
   },
   {
+    name: 'badge-polluted lines (checking shimmer + split flex lines)',
+    lines: ['checking for larp…', 'LARP', '|', '~73%', 'Feed post', 'Name', '• 2nd', 'Staff Engineer', '2d', 'Follow', 'Some post text right here.'],
+    post: 'Some post text right here.',
+    expect: 'Staff Engineer',
+  },
+  {
     name: 'company post: no headline, body in the slot',
     lines: ['Feed post', 'Visual Studio Code', '2d', '🚀 The latest VS Code release brings new ways to ship.', 'Install the update today.'],
     post: '🚀 The latest VS Code release brings new ways to ship.\nInstall the update today.',

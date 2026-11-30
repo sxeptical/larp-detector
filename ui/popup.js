@@ -73,8 +73,13 @@ $('provider').addEventListener('change', (e) => {
 });
 $('options').addEventListener('click', () => chrome.runtime.openOptionsPage());
 $('clear').addEventListener('click', async () => {
+  const btn = $('clear');
   await send({ type: 'CLEAR_CACHE' });
-  refresh();
+  await refresh();
+  btn.textContent = 'Cleared';
+  setTimeout(() => {
+    btn.textContent = 'Clear cache';
+  }, 1500);
 });
 
 // Firefox MV3 treats content-script hosts as optional: until the user allows

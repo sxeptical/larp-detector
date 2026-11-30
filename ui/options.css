@@ -61,6 +61,22 @@ h2 {
   margin: 0 0 12px;
 }
 
+.card__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.save-status {
+  font-size: 12px;
+  color: #16a34a;
+}
+
+.save-status--bad {
+  color: #dc2626;
+}
+
 .card {
   background: var(--card);
   border: 1px solid var(--line);

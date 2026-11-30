@@ -1,6 +1,6 @@
 /** LARP Detector — options page. */
 
-import { DEFAULT_MODELS } from '../lib/jev-client.js';
+import { DEFAULT_MODELS, resolveModel } from '../lib/jev-client.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -18,7 +18,16 @@ function applyProviderVisibility() {
   const isOpenRouter = provider.startsWith('openrouter');
   $('key-typesafe').hidden = provider !== 'typesafe';
   $('key-openrouter').hidden = !isOpenRouter;
+  $('model-field').hidden = provider === 'mock';
   $('model').placeholder = DEFAULT_MODELS[provider] || '';
+
+  const typed = $('model').value.trim();
+  const resolved = resolveModel(provider, typed);
+  if (typed && resolved !== typed) {
+    $('model-hint').textContent = `"${typed}" isn't valid for this provider — using ${resolved} instead. Clear or replace it to override.`;
+    return;
+  }
+
   $('model-hint').textContent = isOpenRouter
     ? provider === 'openrouter'
       ? `Leave empty for ${DEFAULT_MODELS.openrouter}. Any model the Decisions router serves works.`
@@ -30,6 +39,20 @@ function applyProviderVisibility() {
 // pages). Until they've loaded, saving must not send the empty fields — that
 // would overwrite the stored keys.
 let secretsLoaded = false;
+let saveDebounce = null;
+let statusTimer = null;
+
+function showSaveStatus(text, ok = true) {
+  const el = $('save-status');
+  el.textContent = text;
+  el.className = ok ? 'save-status' : 'save-status save-status--bad';
+  clearTimeout(statusTimer);
+  if (ok && text) {
+    statusTimer = setTimeout(() => {
+      el.textContent = '';
+    }, 2000);
+  }
+}
 
 async function load() {
   const [{ ok, settings }, secretsRes] = await Promise.all([
@@ -47,22 +70,36 @@ async function load() {
   applyProviderVisibility();
 }
 
-function save() {
+async function save() {
+  clearTimeout(saveDebounce);
+  saveDebounce = null;
   const patch = { provider: $('provider').value, model: $('model').value.trim() };
   if (secretsLoaded) {
     patch.apiKey = $('apiKey').value.trim();
     patch.openrouterApiKey = $('openrouterApiKey').value.trim();
   }
-  return send({ type: 'SET_SETTINGS', patch });
+  const res = await send({ type: 'SET_SETTINGS', patch });
+  if (res?.ok) showSaveStatus('Saved');
+  else showSaveStatus(`Save failed${res?.error ? `: ${res.error}` : ''}`, false);
+  return res;
+}
+
+function scheduleSave() {
+  clearTimeout(saveDebounce);
+  saveDebounce = setTimeout(save, 350);
 }
 
 $('provider').addEventListener('change', () => {
   applyProviderVisibility();
   save();
 });
-$('apiKey').addEventListener('change', save);
-$('openrouterApiKey').addEventListener('change', save);
-$('model').addEventListener('change', save);
+for (const id of ['apiKey', 'openrouterApiKey', 'model']) {
+  $(id).addEventListener('input', () => {
+    if (id === 'model') applyProviderVisibility();
+    scheduleSave();
+  });
+  $(id).addEventListener('change', save);
+}
 
 for (const btn of document.querySelectorAll('.reveal')) {
   btn.addEventListener('click', () => {

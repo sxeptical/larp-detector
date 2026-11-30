@@ -46,31 +46,29 @@
   --larp-border: #fedf89;
   --larp-accent: #f79009;
 }
-@media (prefers-color-scheme: dark) {
-  .larp-badge,
-  .larp-card {
-    --larp-fg: #fda29b;
-    --larp-bg: rgba(217, 45, 32, 0.16);
-    --larp-border: rgba(253, 162, 155, 0.3);
-    --larp-accent: #f97066;
-    --larp-muted: rgba(255, 255, 255, 0.6);
-    --larp-surface: #1f2024;
-    --larp-text: #ececee;
-  }
-  .larp-badge--real,
-  .larp-card--real {
-    --larp-fg: #75e0a7;
-    --larp-bg: rgba(23, 178, 106, 0.15);
-    --larp-border: rgba(117, 224, 167, 0.3);
-    --larp-accent: #47cd89;
-  }
-  .larp-badge--sponsored,
-  .larp-card--sponsored {
-    --larp-fg: #fec84b;
-    --larp-bg: rgba(247, 144, 9, 0.15);
-    --larp-border: rgba(254, 200, 75, 0.3);
-    --larp-accent: #fdb022;
-  }
+.larp-badge[data-theme='dark'],
+.larp-card[data-theme='dark'] {
+  --larp-fg: #fda29b;
+  --larp-bg: rgba(217, 45, 32, 0.16);
+  --larp-border: rgba(253, 162, 155, 0.3);
+  --larp-accent: #f97066;
+  --larp-muted: rgba(255, 255, 255, 0.6);
+  --larp-surface: #1f2024;
+  --larp-text: #ececee;
+}
+.larp-badge--real[data-theme='dark'],
+.larp-card--real[data-theme='dark'] {
+  --larp-fg: #75e0a7;
+  --larp-bg: rgba(23, 178, 106, 0.15);
+  --larp-border: rgba(117, 224, 167, 0.3);
+  --larp-accent: #47cd89;
+}
+.larp-badge--sponsored[data-theme='dark'],
+.larp-card--sponsored[data-theme='dark'] {
+  --larp-fg: #fec84b;
+  --larp-bg: rgba(247, 144, 9, 0.15);
+  --larp-border: rgba(254, 200, 75, 0.3);
+  --larp-accent: #fdb022;
 }
 
 /* --- The pill: "• LARP | 73%" --------------------------------------------- */
@@ -184,17 +182,18 @@
   100% { background: transparent; }
 }
 
-@media (prefers-color-scheme: dark) {
-  .larp-stamp::after {
-    border-color: #f97066;
-    color: #f97066;
-    background: rgba(31, 32, 36, 0.85);
+.larp-stamp[data-theme='dark']::after {
+  border-color: #f97066;
+  color: #f97066;
+  background: rgba(31, 32, 36, 0.85);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .larp-stamp[data-theme='dark']:not(.is-settled)::after {
+    box-shadow: inset 0 0 0 3px #1f2024, inset 0 0 0 5px #f97066;
   }
-  @media (prefers-reduced-motion: no-preference) {
-    .larp-stamp:not(.is-settled)::after {
-      box-shadow: inset 0 0 0 3px #1f2024, inset 0 0 0 5px #f97066;
-    }
-  }
+}
+.larp-stamp.is-settled[data-compact='1']::after {
+  display: none;
 }
 @media (max-width: 600px) {
   .larp-stamp.is-settled::after { display: none; }
@@ -213,13 +212,11 @@
   background-size: 200% 100%;
   animation: larp-shimmer 1.4s linear infinite;
 }
-@media (prefers-color-scheme: dark) {
-  .larp-badge--analyzing {
-    --larp-bg: rgba(255, 255, 255, 0.05);
-    --larp-border: rgba(255, 255, 255, 0.1);
-    background: linear-gradient(90deg, var(--larp-bg) 0%, rgba(255, 255, 255, 0.12) 50%, var(--larp-bg) 100%);
-    background-size: 200% 100%;
-  }
+.larp-badge--analyzing[data-theme='dark'] {
+  --larp-bg: rgba(255, 255, 255, 0.05);
+  --larp-border: rgba(255, 255, 255, 0.1);
+  background: linear-gradient(90deg, var(--larp-bg) 0%, rgba(255, 255, 255, 0.12) 50%, var(--larp-bg) 100%);
+  background-size: 200% 100%;
 }
 @keyframes larp-shimmer {
   from { background-position: 100% 0; }
@@ -245,6 +242,9 @@
   font-size: 12px;
   line-height: 1.45;
   pointer-events: none;
+}
+.larp-card.is-pinned {
+  pointer-events: auto;
 }
 .larp-card__head {
   display: flex;

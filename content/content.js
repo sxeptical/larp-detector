@@ -7,7 +7,7 @@
  * All judgment lives in the background worker (and lib/). This file only does
  * DOM work. LinkedIn is Ember with obfuscated classes and a virtualized feed
  * (nodes are recycled for different posts), so we:
- *   - anchor identity on `data-urn` attributes, not classes
+ *   - anchor identity on `componentkey` (with `data-urn` fallbacks), not classes
  *   - keep every selector in SELECTORS, with fallbacks, so fixes are one-file
  *   - key analysis on (node, current urn) so recycled nodes get re-analyzed
  *   - keep a per-page verdict map so re-scrolled posts re-badge instantly
@@ -71,6 +71,8 @@
   let mutationTimer = null;
   let scanTimer = null;
   let tornDown = false;
+  const lifecycle = typeof AbortController === 'function' ? new AbortController() : null;
+  const listenerOpts = (extra = {}) => (lifecycle ? { ...extra, signal: lifecycle.signal } : extra);
 
   /** Debug counters — read from the console or the browser-control test harness. */
   const debug = (window.__larpDebug = {
@@ -234,18 +236,23 @@
    * observer catches the rest.
    */
   function watchNavigation() {
-    const rescanSoon = () => setTimeout(scheduleScan, 500);
-    if (window.navigation?.addEventListener) window.navigation.addEventListener('navigate', rescanSoon);
-    else window.addEventListener('popstate', rescanSoon);
+    const rescanSoon = () => {
+      if (!tornDown) setTimeout(scheduleScan, 500);
+    };
+    if (window.navigation?.addEventListener) {
+      window.navigation.addEventListener('navigate', rescanSoon, listenerOpts());
+    } else {
+      window.addEventListener('popstate', rescanSoon, listenerOpts());
+    }
   }
 
   let scanScheduled = false;
   function scheduleScan() {
-    if (scanScheduled) return;
+    if (scanScheduled || tornDown) return;
     scanScheduled = true;
     requestIdleCallback(() => {
       scanScheduled = false;
-      scan();
+      if (!tornDown) scan();
     });
   }
 
@@ -261,7 +268,7 @@
   }
 
   function scan() {
-    if (!settings.enabled) {
+    if (!settings.enabled || document.hidden) {
       stopScanTimer();
       return;
     }
@@ -282,7 +289,7 @@
   }
 
   function startScanTimer() {
-    if (!scanTimer && !tornDown) scanTimer = setInterval(scan, SCAN_INTERVAL_MS);
+    if (!scanTimer && !tornDown && !document.hidden) scanTimer = setInterval(scan, SCAN_INTERVAL_MS);
   }
 
   function stopScanTimer() {
@@ -403,9 +410,10 @@
   const RE_FOLLOW_LINE = new RegExp(`^[•·]?\\s*(${wordAlternation(FOLLOW_WORDS)}|\\+)$`, 'iu');
   const RE_SOCIAL_LINE = /(likes|liked|reposted|commented on|celebrates) this|and \d+ others/i;
   // Our own badge renders inside the card and pollutes innerText — filter it.
-  // The pill is inline-flex, so it appears as ONE line: "LARP | 33%".
-  // Legacy role labels are kept so stale-build badges in test pages don't leak.
-  const RE_BADGE_LABEL = /^(real( one)?|larp|sponsored|philosopher|10x engineer|influencer|martyr|bait|ai slop)(\s*[|·]?\s*~?\d{1,3}%)?$/i;
+  // The pill is inline-flex, so it appears as ONE line ("LARP | 33%") or
+  // split across flex items ("LARP", "|", "33%"). Legacy role labels are kept
+  // so stale-build badges in test pages don't leak.
+  const RE_BADGE_LABEL = /^(checking for larp…|\||real( one)?|larp|sponsored|philosopher|10x engineer|influencer|martyr|bait|ai slop)(\s*[|·]?\s*~?\d{1,3}%)?$/i;
   const RE_PERCENT = /^~?\d{1,3}%$/;
 
   function cardLines(el) {
@@ -453,8 +461,15 @@
   function isPromotedCard(el, lines) {
     if (lines.slice(0, 4).some((l) => RE_PROMOTED_LINE.test(l))) return true;
     for (const sel of SELECTORS.actor) {
-      const actorText = el.querySelector(sel)?.innerText?.slice(0, 200) || '';
-      if (RE_PROMOTED_WORD.test(actorText)) return true;
+      const actors = el.querySelectorAll ? [...el.querySelectorAll(sel)] : [el.querySelector(sel)].filter(Boolean);
+      for (const actor of actors) {
+        if (typeof POST_SELECTOR === 'string') {
+          const owner = actor.closest?.(POST_SELECTOR);
+          if (owner && owner !== el) continue;
+        }
+        const actorText = actor.innerText?.slice(0, 200) || '';
+        if (RE_PROMOTED_WORD.test(actorText)) return true;
+      }
     }
     return false;
   }
@@ -465,7 +480,7 @@
 
     let post_text = '';
     for (const sel of SELECTORS.text) {
-      const node = el.querySelector(sel);
+      const node = firstOwnNode(el, sel);
       const text = node ? stripTrailingControls(node, node.innerText?.trim() || '') : '';
       if (text.length > post_text.length) post_text = text;
     }
@@ -476,7 +491,7 @@
 
     let author_headline = '';
     for (const sel of SELECTORS.headline) {
-      const text = el.querySelector(sel)?.innerText?.trim() || '';
+      const text = firstOwnNode(el, sel)?.innerText?.trim() || '';
       if (text) {
         author_headline = text.slice(0, 200);
         break;
@@ -487,6 +502,20 @@
     if (!author_headline) author_headline = extractHeadlineFromLines(lines, post_text);
 
     return { urn, post_text, author_headline, media: extractMedia(el), isPromoted: isPromotedCard(el, lines) };
+  }
+
+  /** True when `node` belongs to `el` itself and not to a nested reshared card. */
+  function isOwnNode(el, node) {
+    const owner = node.closest?.(POST_SELECTOR);
+    return !owner || owner === el;
+  }
+
+  function ownNodes(el, sel) {
+    return [...el.querySelectorAll(sel)].filter((n) => isOwnNode(el, n));
+  }
+
+  function firstOwnNode(el, sel) {
+    return ownNodes(el, sel)[0] ?? null;
   }
 
   /**
@@ -511,17 +540,17 @@
   const RE_GENERIC_ALT = /^(view\b|image\b|photo\b|no alternative text)|profile|logo/i;
   function extractMedia(el) {
     const kinds = [];
-    if (el.querySelector('video')) kinds.push('video');
-    const bigImages = [...el.querySelectorAll('img')].filter((im) => im.width >= 200 && !/profile/i.test(im.alt || ''));
+    if (firstOwnNode(el, 'video')) kinds.push('video');
+    const bigImages = ownNodes(el, 'img').filter((im) => im.width >= 200 && !/profile/i.test(im.alt || ''));
     // A video's poster frame is an <img> too — don't report it as a photo.
     if (bigImages.length && !kinds.includes('video')) kinds.push(bigImages.length > 1 ? `${bigImages.length} images` : 'image');
-    if (el.querySelector('iframe[title*="document" i], [aria-label*="document" i], [aria-label*="carousel" i]')) kinds.push('document');
+    if (firstOwnNode(el, 'iframe[title*="document" i], [aria-label*="document" i], [aria-label*="carousel" i]')) kinds.push('document');
 
     const alts = [...new Set(bigImages.map((im) => (im.alt || '').trim()).filter((a) => a.length > 12 && !RE_GENERIC_ALT.test(a)))];
 
     const links = [];
     const seen = new Set();
-    for (const a of el.querySelectorAll('a[href]')) {
+    for (const a of ownNodes(el, 'a[href]')) {
       let url;
       try { url = new URL(a.href); } catch { continue; }
       if (/(^|\.)linkedin\.com$/.test(url.hostname)) continue;
@@ -696,31 +725,61 @@
    * sits beside "…" and the dismiss "x" on some cards and on a second row on
    * others, so it's measured per card instead of hard-coded.
    */
+  /**
+   * Match LinkedIn's actual surface theme (not just OS prefers-color-scheme,
+   * since users commonly run dark macOS with light LinkedIn).
+   */
+  function pageTheme() {
+    const html = document.documentElement;
+    if (html?.classList?.contains('theme--dark') || html?.dataset?.theme === 'dark') return 'dark';
+    if (html?.classList?.contains('theme--light') || html?.dataset?.theme === 'light') return 'light';
+    try {
+      const bg = window.getComputedStyle?.(document.body)?.backgroundColor;
+      const m = bg?.match(/^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\s*\)$/);
+      if (m && (m[4] === undefined || Number(m[4]) > 0.2)) {
+        const lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]);
+        return lum < 128 ? 'dark' : 'light';
+      }
+    } catch {
+      // ignore in minimal test DOMs
+    }
+    return window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ? 'dark' : 'light';
+  }
+
   function pillRightOffset(el) {
     const card = el.getBoundingClientRect();
-    if (!card.width) return PILL_MIN_RIGHT;
+    if (!card.width) return { right: PILL_MIN_RIGHT, compactStamp: false };
     const rowTop = card.top + PILL_ROW.top;
     const rowBottom = card.top + PILL_ROW.bottom;
     let right = PILL_MIN_RIGHT;
     for (const control of el.querySelectorAll(HEADER_CONTROLS)) {
-      if (control.closest('.larp-badge')) continue;
+      if (control.closest('.larp-badge') || control.closest('[data-testid="expandable-text-box"]')) continue;
       const r = control.getBoundingClientRect();
       if (!r.width || !r.height) continue; // hidden
       if (r.bottom <= rowTop || r.top >= rowBottom) continue; // not on the pill's row
       if (r.left < card.left + card.width / 2) continue; // the author side of the header
       right = Math.max(right, Math.ceil(card.right - r.left) + PILL_GAP);
     }
-    return right;
+    // Hide the settled stamp if placing it 124px left of the pill would crowd the author name.
+    const compactStamp = card.width - (right + 124) < 260;
+    return { right, compactStamp };
   }
 
   /** Re-measured on every rescan: Follow renders late and changes width once clicked. */
   function placeBadges(el) {
     const badges = [...badgesOf(el)];
     if (!badges.length) return;
-    const right = `${pillRightOffset(el)}px`;
+    const { right: px, compactStamp } = pillRightOffset(el);
+    const right = `${px}px`;
+    const theme = pageTheme();
     for (const badge of badges) {
       if (badge.style.getPropertyValue?.('--larp-pill-right') !== right) {
         badge.style.setProperty?.('--larp-pill-right', right);
+      }
+      if (badge.dataset.theme !== theme) badge.dataset.theme = theme;
+      if (badge.classList.contains('larp-stamp')) {
+        if (compactStamp) badge.dataset.compact = '1';
+        else delete badge.dataset.compact;
       }
     }
   }
@@ -732,8 +791,13 @@
     badge.className = 'larp-badge larp-badge--analyzing';
     badge.dataset.urn = urn;
     badge.dataset.kind = 'analyzing';
+    badge.dataset.theme = pageTheme();
     badge.textContent = 'checking for larp…';
     insertBadge(el, badge);
+  }
+
+  function verdictSignature(verdict) {
+    return `${verdict.label || 'LARP'}|${verdict.pct ?? ''}|${verdict.estimated ? '1' : '0'}|${verdict.score ?? ''}|${verdict.source || ''}`;
   }
 
   function applyVerdict(el, urn, verdict, show, opts = {}) {
@@ -749,29 +813,37 @@
       return;
     }
 
-    // Idempotence: the 3s scan re-visits visible posts. If the badge already
-    // shows this exact verdict, do nothing — no re-render, no re-animation.
+    const sig = verdictSignature(verdict);
+    // Idempotence: the 3s scan re-visits visible posts. Match only the pill
+    // (never the stamp alone, which would hide a dropped pill) and compare the
+    // full verdict signature so switching providers refreshes stale hover data.
     const existing = [...badgesOf(el)].find(
-      (b) => b.dataset.urn === urn && b.dataset.kind === 'verdict'
+      (b) => b.dataset.urn === urn && b.dataset.kind === 'verdict' && !b.classList.contains('larp-stamp')
     );
-    if (
-      existing &&
-      existing.dataset.label === verdict.label &&
-      existing.dataset.pct === String(verdict.pct ?? '')
-    ) {
+    if (existing && existing.dataset.sig === sig) {
       placeBadges(el);
       return;
     }
 
-    removeBadge(el, urn, 'verdict');
-
     const tone = verdict.kind === 'genuine' ? 'real' : verdict.kind === 'sponsored' ? 'sponsored' : 'larp';
+    // Preserve an existing LARP stamp when replacing only the pill (e.g. pill
+    // dropped by re-render or provider switched), avoiding an unwanted re-slam.
+    const keptStamp =
+      tone === 'larp'
+        ? [...badgesOf(el)].find((b) => b.dataset.urn === urn && b.classList.contains('larp-stamp'))
+        : null;
+    for (const b of badgesOf(el)) {
+      if (b !== keptStamp && b.dataset.urn === urn && b.dataset.kind === 'verdict') disposeBadge(b);
+    }
+
     const badge = document.createElement('div');
     badge.className = `larp-badge larp-badge--${tone}`;
     badge.dataset.urn = urn;
     badge.dataset.kind = 'verdict';
     badge.dataset.label = verdict.label || 'LARP';
     badge.dataset.pct = String(verdict.pct ?? '');
+    badge.dataset.sig = sig;
+    badge.dataset.theme = pageTheme();
     badge.tabIndex = 0;
     badge.setAttribute('role', 'button');
     badge.setAttribute('aria-label', `${verdict.label}${typeof verdict.pct === 'number' ? `, ${verdict.pct}%` : ''}. Show details`);
@@ -800,7 +872,7 @@
     }
 
     attachHoverCard(badge, verdict, tone);
-    if (tone === 'larp') el.appendChild(stampFor(badge));
+    if (tone === 'larp' && !keptStamp) el.appendChild(stampFor(badge));
     insertBadge(el, badge);
   }
 
@@ -859,7 +931,8 @@
     hideHoverCard();
     const card = document.createElement('div');
     card.id = HOVER_CARD_ID;
-    card.className = `larp-card larp-card--${tone}`;
+    card.className = `larp-card larp-card--${tone}${pinned ? ' is-pinned' : ''}`;
+    card.dataset.theme = pageTheme();
     card.setAttribute('role', 'tooltip');
 
     const head = document.createElement('div');
@@ -904,8 +977,10 @@
     const w = card.offsetWidth;
     const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w));
     const below = r.bottom + 6 + card.offsetHeight < window.innerHeight;
+    const rawTop = below ? r.bottom + 6 : r.top - card.offsetHeight - 6;
+    const top = Math.max(8, Math.min(window.innerHeight - card.offsetHeight - 8, rawTop));
     card.style.left = `${left}px`;
-    card.style.top = `${below ? r.bottom + 6 : r.top - card.offsetHeight - 6}px`;
+    card.style.top = `${top}px`;
     hoverCard = card;
     hoverBadge = badge;
     hoverPinned = pinned;
@@ -939,14 +1014,35 @@
     });
   }
 
-  window.addEventListener('scroll', hideHoverCard, { passive: true, capture: true });
-  // A press anywhere but the pill closes a pinned card.
+  window.addEventListener('scroll', hideHoverCard, listenerOpts({ passive: true, capture: true }));
+  // A press anywhere outside the pill and pinned card closes it.
   document.addEventListener?.(
     'pointerdown',
     (e) => {
-      if (hoverPinned && !hoverBadge?.contains(e.target)) hideHoverCard();
+      if (tornDown) return;
+      if (hoverPinned && !hoverBadge?.contains(e.target) && !hoverCard?.contains(e.target)) hideHoverCard();
     },
-    true
+    listenerOpts({ capture: true })
+  );
+  document.addEventListener?.(
+    'keydown',
+    (e) => {
+      if (!tornDown && e.key === 'Escape' && hoverCard) hideHoverCard();
+    },
+    listenerOpts({ capture: true })
+  );
+  document.addEventListener?.(
+    'visibilitychange',
+    () => {
+      if (tornDown) return;
+      if (document.hidden) {
+        stopScanTimer();
+        hideHoverCard();
+      } else {
+        scheduleScan();
+      }
+    },
+    listenerOpts()
   );
 
   function removeAllBadges() {
@@ -954,7 +1050,10 @@
     for (const badge of document.querySelectorAll('.larp-badge')) disposeBadge(badge);
     clearPageCache();
     for (const el of document.querySelectorAll(POST_SELECTOR)) {
+      intersectionObserver?.unobserve?.(el);
       analyzedNodeUrn.delete(el);
+      textlessTries.delete(el);
+      el.classList?.remove?.('larp-post-anchor');
       delete el.dataset.larpObserved;
     }
   }
@@ -965,7 +1064,11 @@
   /** Lets a test harness (or a session teardown) stop this instance cleanly. */
   window.__larpTeardown = () => {
     tornDown = true;
+    lifecycle?.abort();
     stopScanTimer();
+    clearTimeout(mutationTimer);
+    mutationTimer = null;
+    hideHoverCard();
     intersectionObserver?.disconnect();
     mutationObserver?.disconnect();
     try {
@@ -975,8 +1078,12 @@
     }
   };
 
-  window.addEventListener('pagehide', stopScanTimer);
-  window.addEventListener('pageshow', () => {
-    if (!tornDown) scheduleScan(); // restarts the periodic scan if there are posts
-  });
+  window.addEventListener('pagehide', stopScanTimer, listenerOpts());
+  window.addEventListener(
+    'pageshow',
+    () => {
+      if (!tornDown) scheduleScan(); // restarts the periodic scan if there are posts
+    },
+    listenerOpts()
+  );
 })();
